@@ -68,7 +68,7 @@ module m_optprop_LUT
     & t_boxmc_wedge_5_8, &
     & t_boxmc_wedge_18_8
 
-  use m_tenstream_interpolation, only: interp_vec_simplex_nd
+  use m_tenstream_interpolation, only: interp_vec_simplex_nd, interp_vec_reduce_trailing_dims
   use m_netcdfio
 
   use m_mmap, only: arr_to_mmap, munmap_mmap_ptr
@@ -115,8 +115,23 @@ module m_optprop_LUT
   integer(mpiint) :: iierr
   integer(mpiint) :: mpierr
 
+  ! A direct LUT interpolated to one sun position, i.e. reduced to the dimensions before the trailing phi/theta.
+  ! The sun position is the same for all cells of a solve, so lookups then interpolate in 4 instead of 6 dimensions
+  ! and only touch a small table instead of the whole (memory mapped) LUT.
+  ! It is referenced by a pointer, so that it can be updated in the lookup routines, where the LUT object is intent(in).
+  type t_sun_cache
+    real(irealLUT), allocatable :: c(:, :)
+    real(irealLUT) :: pti(2) = -1 ! location in the phi/theta dims for which c is valid
+    logical :: lvalid = .false.
+    ! a different sun position is only cached after it was requested sun_cache_rebuild_threshold times in a row,
+    ! callers with changing angles thus fall back to the full interpolation instead of rebuilding the cache each call
+    real(irealLUT) :: pti_candidate(2) = -1
+    integer(iintegers) :: Ncandidate = 0
+  end type
+
   type t_table
     real(irealLUT), pointer :: c(:, :) => null() ! depending on config has Ndim_1*Ndim_2*etc. many entries
+    type(t_sun_cache), pointer :: sun_cache => null()
     real(irealLUT), allocatable :: stddev_tol(:) ! maxval of tolerance for a given entry
     character(default_str_len), allocatable :: table_name_c(:)
     character(default_str_len), allocatable :: table_name_tol(:)
@@ -127,6 +142,7 @@ module m_optprop_LUT
   type, abstract, extends(t_optprop_base) :: t_optprop_LUT
     type(t_table), allocatable :: Sdiff, Sdir, Tdir
     logical :: initialized = .false., optprop_LUT_debug = ldebug_optprop
+    logical :: lsun_cache = .false. ! use t_sun_cache for direct lookups, enabled with -LUT_sun_cache
     character(default_str_len) :: lutbasename
 
   contains
@@ -178,6 +194,9 @@ module m_optprop_LUT
   ! interp_mode 1 == nearest neighbour interpolation
   ! interp_mode 2 == linear interpolation
   integer(iintegers), parameter :: interp_mode = 2
+
+  ! number of consecutive lookups with a new sun position before the sun cache is rebuilt for it
+  integer(iintegers), parameter :: sun_cache_rebuild_threshold = 1000
 
   logical, parameter :: ldebug = .false.
 
@@ -295,6 +314,17 @@ contains
 
     call OPP%set_parameter_space()
 
+    ! opt-in: the cache costs ~13 MB per rank and LUT object (3_10), which adds up on nodes with many ranks
+    OPP%lsun_cache = .false.
+    call get_petsc_opt('', '-LUT_sun_cache', OPP%lsun_cache, lflg, ierr); call CHKERR(ierr)
+    associate (dims => OPP%dirconfig%dims) ! only for LUTs whose trailing dims are the sun angles
+      if (size(dims) .lt. 3) then
+        OPP%lsun_cache = .false.
+      else if (trim(dims(size(dims) - 1)%dimname) .ne. 'phi' .or. trim(dims(size(dims))%dimname) .ne. 'theta') then
+        OPP%lsun_cache = .false.
+      end if
+    end associate
+
     load_diffuse_LUT_first = .false.
     call get_petsc_opt('', '-load_diffuse_LUT_first', load_diffuse_LUT_first, lflg, ierr); call CHKERR(ierr)
 
@@ -341,12 +371,14 @@ contains
       if (luse_memory_map .and. associated(OPP%Tdir%c)) then
         call munmap_mmap_ptr(OPP%Tdir%c, ierr); call CHKERR(ierr)
       end if
+      if (associated(OPP%Tdir%sun_cache)) deallocate (OPP%Tdir%sun_cache)
       deallocate (OPP%Tdir)
     end if
     if (allocated(OPP%Sdir)) then
       if (luse_memory_map .and. associated(OPP%Sdir%c)) then
         call munmap_mmap_ptr(OPP%Sdir%c, ierr); call CHKERR(ierr)
       end if
+      if (associated(OPP%Sdir%sun_cache)) deallocate (OPP%Sdir%sun_cache)
       deallocate (OPP%Sdir)
     end if
     if (allocated(OPP%Sdiff)) then
@@ -498,6 +530,8 @@ contains
     allocate (OPP%Tdir)
     OPP%Sdir%c => null()
     OPP%Tdir%c => null()
+    allocate (OPP%Sdir%sun_cache)
+    allocate (OPP%Tdir%sun_cache)
 
     errcnt = 0
 
@@ -1480,7 +1514,7 @@ contains
       ind1d = ind_nd_to_1d(OPP%dirconfig%offsets, nint(pti_buffer(1:size(sample_pts)), kind=iintegers))
       C = OPP%Tdir%c(:, ind1d)
     case (2)
-      call interp_vec_simplex_nd(pti_buffer(1:size(sample_pts)), OPP%Tdir%c, OPP%dirconfig%offsets, C)
+      call interp_dir_table(OPP%Tdir, OPP%dirconfig, OPP%lsun_cache, pti_buffer(1:size(sample_pts)), C)
     case default
       call CHKERR(1_mpiint, 'interpolation mode '//toStr(interp_mode)//' not implemented yet! please choose something else!')
     end select
@@ -1502,6 +1536,50 @@ contains
       end if
     end if
     !call CHKERR(1_mpiint, 'DEBUG')
+  end subroutine
+
+  ! linear interpolation in a direct table, using the sun cache if enabled and valid for the sun position in pti
+  subroutine interp_dir_table(table, config, lsun_cache, pti, C)
+    type(t_table), intent(in) :: table
+    type(t_op_config), intent(in) :: config
+    logical, intent(in) :: lsun_cache
+    real(irealLUT), intent(in) :: pti(:) ! locations in all dims of the table, the last two are phi/theta
+    real(irealLUT), intent(out) :: C(:)
+
+    type(t_sun_cache), pointer :: cache
+    integer(iintegers) :: N
+
+    if (lsun_cache .and. associated(table%sun_cache)) then
+      N = size(pti)
+      cache => table%sun_cache
+
+      if (cache%lvalid) then
+        if (all(cache%pti .eq. pti(N - 1:N))) then
+          cache%Ncandidate = 0
+          call interp_vec_simplex_nd(pti(1:N - 2), cache%c, config%offsets(1:N - 2), C)
+          return
+        end if
+      end if
+
+      if (all(cache%pti_candidate .eq. pti(N - 1:N))) then
+        cache%Ncandidate = cache%Ncandidate + 1
+      else
+        cache%pti_candidate = pti(N - 1:N)
+        cache%Ncandidate = 1
+      end if
+
+      if (cache%Ncandidate .ge. sun_cache_rebuild_threshold) then
+        if (.not. allocated(cache%c)) allocate (cache%c(size(table%c, dim=1), config%offsets(N - 1)))
+        call interp_vec_reduce_trailing_dims(pti(N - 1:N), table%c, config%offsets, cache%c)
+        cache%pti = pti(N - 1:N)
+        cache%lvalid = .true.
+        cache%Ncandidate = 0
+        call interp_vec_simplex_nd(pti(1:N - 2), cache%c, config%offsets(1:N - 2), C)
+        return
+      end if
+    end if
+
+    call interp_vec_simplex_nd(pti, table%c, config%offsets, C)
   end subroutine
 
   subroutine LUT_get_dir2diff(OPP, sample_pts, C)
@@ -1535,7 +1613,7 @@ contains
       ind1d = ind_nd_to_1d(OPP%dirconfig%offsets, nint(pti_buffer(1:size(sample_pts)), kind=iintegers))
       C = OPP%Sdir%c(:, ind1d)
     case (2)
-      call interp_vec_simplex_nd(pti_buffer(1:size(sample_pts)), OPP%Sdir%c, OPP%dirconfig%offsets, C)
+      call interp_dir_table(OPP%Sdir, OPP%dirconfig, OPP%lsun_cache, pti_buffer(1:size(sample_pts)), C)
     case default
       call CHKERR(1_mpiint, 'interpolation mode '//toStr(interp_mode)//' not implemented yet! please choose something else!')
     end select
