@@ -28,7 +28,7 @@ module m_tenstream_interpolation
 
   private
   public :: interp_4d, interp_4d_recursive, interp_2d, &
-            interp_1d, interp_vec_simplex_nd
+            interp_1d, interp_vec_simplex_nd, interp_vec_reduce_trailing_dims
 
   ! a has the bounds on axes
   ! t has the distance weights
@@ -356,6 +356,61 @@ contains
         end if
       end do
       Cres = Cres + w * db(:, ofs)
+    end do
+  end subroutine
+
+  ! Interpolate a db in its trailing dimensions only, i.e. reduce it to a db over the leading dimensions.
+  ! With Nlead = size(db_offsets) - size(pti_trailing), the result Cred has shape (size(db,1), db_offsets(Nlead+1))
+  ! and interp_vec_simplex_nd(pti(1:Nlead), Cred, db_offsets(1:Nlead), C)
+  ! gives the same result as interp_vec_simplex_nd(pti, db, db_offsets, C) (up to rounding),
+  ! including the lattice snapping of the trailing dimensions.
+  pure subroutine interp_vec_reduce_trailing_dims(pti_trailing, db, db_offsets, Cred)
+    real(irealLUT), intent(in) :: pti_trailing(:) ! weigths/indices in the trailing dimensions of the db
+    real(irealLUT), intent(in) :: db(:, :)
+    integer(iintegers), intent(in) :: db_offsets(:) ! offsets of all dimensions of the db
+    real(irealLUT), intent(out) :: Cred(:, :)
+
+    integer(iintegers) :: Nlead, Ninterp, Nred, b, d, i, ofs, ofs_base
+    real(irealLUT) :: w
+    integer(iintegers) :: ioff_lo(size(pti_trailing)), ioff_hi(size(pti_trailing))
+    real(irealLUT) :: wlo(size(pti_trailing)), whi(size(pti_trailing))
+
+    Nlead = size(db_offsets) - size(pti_trailing)
+    Nred = size(Cred, dim=2)
+    Ninterp = 0
+    ofs_base = 0
+
+    do d = 1, size(pti_trailing)
+      associate (p => pti_trailing(d), dofs => db_offsets(Nlead + d))
+        if (dim_needs_interpolation(p)) then
+          Ninterp = Ninterp + 1
+          b = int(p)
+          whi(Ninterp) = p - real(b, irealLUT)
+          wlo(Ninterp) = one - whi(Ninterp)
+          ioff_lo(Ninterp) = dofs * (b - 1)
+          ioff_hi(Ninterp) = dofs * b
+        else
+          ofs_base = ofs_base + dofs * (nint(p) - 1)
+        end if
+      end associate
+    end do
+
+    Cred = zero
+    do b = 0, 2**Ninterp - 1
+      ofs = ofs_base
+      w = one
+      do d = 1, Ninterp
+        if (btest(b, d - 1)) then
+          ofs = ofs + ioff_hi(d)
+          w = w * whi(d)
+        else
+          ofs = ofs + ioff_lo(d)
+          w = w * wlo(d)
+        end if
+      end do
+      do i = 1, Nred
+        Cred(:, i) = Cred(:, i) + w * db(:, ofs + i)
+      end do
     end do
   end subroutine
 
