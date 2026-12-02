@@ -309,7 +309,7 @@ contains
     type(t_pprts_buildings), intent(inout), optional :: opt_buildings
     real(ireals), intent(in), optional, dimension(:, :, :) :: opt_tau
 
-    integer(iintegers) :: ig, i, j, k, icol, ke, ke1
+    integer(iintegers) :: ig, k, ke, ke1
     integer(mpiint) :: myid
 
     real(ireals), allocatable, dimension(:, :, :) :: kabs, ksca, kg ! [nlyr, local_nx, local_ny]
@@ -365,40 +365,8 @@ contains
       call spectral_integration_progress_report(comm, ecckd_data_thermal, ig, ierr); call CHKERR(ierr)
       call ts_log_begin(ecckd_log_events%ecckd_optprop, ierr); call CHKERR(ierr)
 
-      do j = 1, solver%C_one%ym
-        do i = 1, solver%C_one%xm
-          icol = i + (j - 1_iintegers) * solver%C_one%xm
-
-          do k = 1, ke
-            call ecckd_optprop(&
-              & ecckd_data_thermal, atm, &
-              & .false., k, icol, ig, &
-              & kabs(size(kabs, dim=1) + 1 - k, i, j), &
-              & ksca(size(ksca, dim=1) + 1 - k, i, j), &
-              & kg(size(kg, dim=1) + 1 - k, i, j), &
-              & ierr); call CHKERR(ierr)
-          end do
-
-          do k = 1, ke1
-            call ecckd_planck( &
-              & ecckd_data_thermal, &
-              & ig, &
-              & atm%tlev(k, icol), &
-              & Blev(ke1 + 1 - k, i, j), &
-              & ierr); call CHKERR(ierr)
-          end do
-          if (allocated(atm%tskin)) then
-            call ecckd_planck( &
-              & ecckd_data_thermal, &
-              & ig, &
-              & atm%tskin(icol), &
-              & Bsrfc(i, j), &
-              & ierr); call CHKERR(ierr)
-          else
-            Bsrfc(i, j) = Blev(ke1, i, j)
-          end if
-        end do
-      end do
+      call compute_optprop(ecckd_data_thermal, atm, .false., ig, kabs, ksca, kg)
+      call compute_planck(ecckd_data_thermal, atm, ig, Blev, Bsrfc)
 
       if (present(opt_buildings)) then
         ! Use spec_buildings%temperature array to hold raw planck values ...
@@ -503,7 +471,7 @@ contains
 
     real(ireals) :: edirTOA
 
-    integer(iintegers) :: i, j, icol, k, ig, ke
+    integer(iintegers) :: ig, ke
     integer(mpiint) :: myid
 
     real(ireals), allocatable, dimension(:, :, :) :: kabs, ksca, kg      ! [nlyr, local_nx, local_ny]
@@ -548,22 +516,7 @@ contains
       call spectral_integration_progress_report(comm, ecckd_data_solar, ig, ierr); call CHKERR(ierr)
       call ts_log_begin(ecckd_log_events%ecckd_optprop, ierr); call CHKERR(ierr)
 
-      do j = 1, solver%C_one%ym
-        do i = 1, solver%C_one%xm
-          icol = i + (j - 1_iintegers) * solver%C_one%xm
-
-          do k = 1, ke
-            call ecckd_optprop(&
-              & ecckd_data_solar, atm, &
-              & .true., k, icol, ig, &
-              & kabs(size(kabs, dim=1) + 1 - k, i, j), &
-              & ksca(size(ksca, dim=1) + 1 - k, i, j), &
-              & kg(size(kg, dim=1) + 1 - k, i, j), &
-              & ierr); call CHKERR(ierr)
-          end do
-        end do
-      end do
-
+      call compute_optprop(ecckd_data_solar, atm, .true., ig, kabs, ksca, kg)
       call add_optional_optprop(solver%atm%dz, kabs, ksca, kg, opt_tau, opt_w0, opt_g)
       call ts_log_end(ecckd_log_events%ecckd_optprop, ierr); call CHKERR(ierr)
 
@@ -627,6 +580,57 @@ contains
       call destroy_buildings(spec_buildings, ierr)
     end if
   end subroutine compute_solar
+
+  !> @brief optical properties of all cells for one g-point, with OpenMP threads
+  !> @details the results are from top to bottom, atm is from bottom to top
+  subroutine compute_optprop(ecckd_data, atm, lsolar, ig, kabs, ksca, kg)
+    type(t_ecckd_data), intent(in) :: ecckd_data
+    type(t_tenstr_atm), intent(in) :: atm
+    logical, intent(in) :: lsolar
+    integer(iintegers), intent(in) :: ig
+    real(ireals), dimension(:, :, :), intent(inout) :: kabs, ksca, kg ! [nlyr, local_nx, local_ny]
+
+    integer(iintegers) :: i, j, k, icol, kt
+    integer(mpiint) :: ierr
+
+!$omp parallel do collapse(2) private(k, icol, kt, ierr)
+    do j = 1, size(kabs, 3)
+      do i = 1, size(kabs, 2)
+        icol = i + (j - 1) * size(kabs, 2)
+        do k = 1, size(kabs, 1)
+          kt = size(kabs, 1) + 1 - k
+          call ecckd_optprop(ecckd_data, atm, lsolar, k, icol, ig, kabs(kt, i, j), ksca(kt, i, j), kg(kt, i, j), ierr)
+          call CHKERR(ierr)
+        end do
+      end do
+    end do
+  end subroutine
+
+  !> @brief Planck emission at the levels and the surface for one g-point, with OpenMP threads
+  subroutine compute_planck(ecckd_data, atm, ig, Blev, Bsrfc)
+    type(t_ecckd_data), intent(in) :: ecckd_data
+    type(t_tenstr_atm), intent(in) :: atm
+    integer(iintegers), intent(in) :: ig
+    real(ireals), intent(inout) :: Blev(:, :, :), Bsrfc(:, :) ! [nlyr+1, local_nx, local_ny] and [local_nx, local_ny]
+
+    integer(iintegers) :: i, j, k, icol
+    integer(mpiint) :: ierr
+
+!$omp parallel do collapse(2) private(k, icol, ierr)
+    do j = 1, size(Blev, 3)
+      do i = 1, size(Blev, 2)
+        icol = i + (j - 1) * size(Blev, 2)
+        do k = 1, size(Blev, 1)
+          call ecckd_planck(ecckd_data, ig, atm%tlev(k, icol), Blev(size(Blev, 1) + 1 - k, i, j), ierr); call CHKERR(ierr)
+        end do
+        if (allocated(atm%tskin)) then
+          call ecckd_planck(ecckd_data, ig, atm%tskin(icol), Bsrfc(i, j), ierr); call CHKERR(ierr)
+        else
+          Bsrfc(i, j) = Blev(size(Blev, 1), i, j)
+        end if
+      end do
+    end do
+  end subroutine
 
   subroutine init_pprts_ecckd(comm, solver, dx, dy, dz, &
                               sundir, &

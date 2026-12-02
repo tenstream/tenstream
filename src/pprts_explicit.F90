@@ -45,18 +45,36 @@ module m_pprts_explicit
     & t_solver, &
     & t_state_container
 
+  use m_pprts_sor, only: &
+    & edir_sweep, &
+    & sor_alloc_field, &
+    & sor_axpby, &
+    & sor_copy, &
+    & sor_destroy, &
+    & sor_dot, &
+    & sor_exchange, &
+    & sor_free_field, &
+    & sor_get_field, &
+    & sor_init, &
+    & sor_put_field, &
+    & sor_sweep, &
+    & sor_update_norm, &
+    & t_sor
+
+  use m_tenstream_log, only: ts_log_begin, ts_log_end
+
   implicit none
 
   private
   public :: &
-    & exchange_diffuse_boundary, &
     & exchange_direct_boundary, &
     & explicit_ediff, &
-    & explicit_ediff_sor_sweep, &
     & explicit_edir, &
     & explicit_edir_forward_sweep
 
   logical, parameter :: ldebug = .false.
+
+  external :: tenstr_cpu_copy_field, tenstr_cpu_update_norm, tenstr_cpu_max_threads ! see pprts_explicit_kernels.F90
 
 contains
 
@@ -71,7 +89,7 @@ contains
     integer(mpiint), intent(out) :: ierr
 
     real(ireals), pointer, dimension(:, :, :, :) :: x0, xg
-
+    real(ireals), allocatable :: vold(:, :, :, :) ! previous iterate
     integer(iintegers), dimension(3) :: dx, dy ! start, end, increment for each dimension
     integer(iintegers) :: iter, maxiter, maxit_ignore
 
@@ -165,6 +183,9 @@ contains
           & ' horizontal-xy-iterator: ['//toStr(dx(3))//', '//toStr(dy(3))//']'
       end if
 
+      allocate (vold, mold=v0)
+      call tenstr_cpu_copy_field(size(v0, kind=iintegers), v0, vold)
+
       ! warm-start ghost from previous solution before the iteration loop
       call exchange_direct_boundary(solver, lsun_north, lsun_east, v0, ierr); call CHKERR(ierr)
 
@@ -179,11 +200,9 @@ contains
 
         ! Residual computations
         if (.not. lskip_residual) then
-          xg(0:C%dof - 1, C%zs:C%ze, C%xs:C%xe, C%ys:C%ye) => vedir
-          x0(0:C%dof - 1, C%zs:C%ze, C%gxs:C%gxe, C%gys:C%gye) => v0
-          residual(iter) = max(tiny(one), norm2_diff(xg, x0(:, :, C%xs:C%xe, C%ys:C%ye)))
-          xg = x0(:, :, C%xs:C%xe, C%ys:C%ye)
-          nullify (xg, x0)
+          call tenstr_cpu_update_norm(shape(v0, kind=iintegers), [i0, i0, i1, i1], v0, vold, residual(iter))
+          residual(iter) = max(tiny(one), residual(iter))
+          call tenstr_cpu_copy_field(size(v0, kind=iintegers), v0, vold)
 
           call imp_allreduce_mean(solver%comm, residual(iter), residual_mean)
           residual(iter) = residual_mean
@@ -386,7 +405,7 @@ contains
 
   subroutine explicit_edir_forward_sweep(solver, coeffs, dx, dy, b, x)
     class(t_solver), intent(in) :: solver
-    real(ireals), target, intent(in) :: coeffs(:, :, :, :)
+    real(ireals), contiguous, intent(in) :: coeffs(:, :, :, :)
     integer(iintegers), dimension(3), intent(in) :: dx, dy ! start, end, increment for each dimension
     real(ireals), target, contiguous, intent(in) :: b(:, :, :, :)
     real(ireals), target, contiguous, intent(inout) :: x(:, :, :, :)
@@ -394,8 +413,6 @@ contains
     real(ireals), pointer :: x0(:, :, :, :), xb(:, :, :, :)
 
     integer(iintegers) :: i, j, k
-    integer(iintegers) :: idst, isrc, src, dst
-    real(ireals), pointer :: v(:, :) ! dim(src, dst)
     logical :: lghost_x, lghost_y, lghost_corner
     integer(iintegers) :: ig, jg, ie, je
 
@@ -428,8 +445,9 @@ contains
       if (lghost_y) x0(0:solver%dirtop%dof - 1, C%zs, C%xs:C%xe, jg) = x0(0:solver%dirtop%dof - 1, C%zs, C%xs:C%xe, je)
       if (lghost_corner) x0(0:solver%dirtop%dof - 1, C%zs, ig, jg) = x0(0:solver%dirtop%dof - 1, C%zs, ie, je)
 
-      ! forward sweep through x
+      ! the ghost columns do not depend on the domain, i.e. we can update them first
       do k = C%zs, C%ze - 1
+        if (.not. (lghost_x .or. lghost_y .or. lghost_corner)) exit
         if (atm%l1d(atmk(atm, k))) then
           if (lghost_x) then
             do j = C%ys, C%ye
@@ -444,14 +462,6 @@ contains
           if (lghost_corner) then
             x0(0:solver%dirtop%dof - 1, k + i1, ig, jg) = x0(0:solver%dirtop%dof - 1, k, ig, jg) * atm%a33(atmk(atm, k), ie, je)
           end if
-          do j = dy(1), dy(2), dy(3)
-            do i = dx(1), dx(2), dx(3)
-
-              do idst = 0, solver%dirtop%dof - 1
-                x0(idst, k + i1, i, j) = x0(idst, k, i, j) * atm%a33(atmk(atm, k), i, j)
-              end do
-            end do
-          end do
         else
           ! the ghost cells: zero gradient across the domain edge, i.e. what enters a ghost cell from the outside
           ! is what leaves it towards the domain. Along the edge, they see their neighbours,
@@ -469,70 +479,10 @@ contains
               call ghost_cell(solver, solver%dir2dir_ghost_y(:, k, i), x0, k, i, jg, i + 1 - xinc, jg + yinc)
             end do
           end if
-          do j = dy(1), dy(2), dy(3)
-            do i = dx(1), dx(2), dx(3)
-
-              v(0:C%dof - 1, 0:C%dof - 1) => coeffs(:, k - C%zs + 1, i - C%xs + 1, j - C%ys + 1)
-
-              dst = 0
-              do idst = 0, solver%dirtop%dof - 1
-                x0(dst, k + i1, i, j) = 0
-                src = 0
-                do isrc = 0, solver%dirtop%dof - 1
-                  x0(dst, k + i1, i, j) = x0(dst, k + i1, i, j) + x0(src, k, i, j) * v(src, dst)
-                  src = src + 1
-                end do
-                do isrc = 0, solver%dirside%dof - 1
-                  x0(dst, k + i1, i, j) = x0(dst, k + i1, i, j) + x0(src, k, i + 1 - xinc, j) * v(src, dst)
-                  src = src + 1
-                end do
-                do isrc = 0, solver%dirside%dof - 1
-                  x0(dst, k + i1, i, j) = x0(dst, k + i1, i, j) + x0(src, k, i, j + 1 - yinc) * v(src, dst)
-                  src = src + 1
-                end do
-                dst = dst + 1
-              end do
-
-              do idst = 0, solver%dirside%dof - 1
-                x0(dst, k, i + xinc, j) = 0
-                src = 0
-                do isrc = 0, solver%dirtop%dof - 1
-                  x0(dst, k, i + xinc, j) = x0(dst, k, i + xinc, j) + x0(src, k, i, j) * v(src, dst)
-                  src = src + 1
-                end do
-                do isrc = 0, solver%dirside%dof - 1
-                  x0(dst, k, i + xinc, j) = x0(dst, k, i + xinc, j) + x0(src, k, i + 1 - xinc, j) * v(src, dst)
-                  src = src + 1
-                end do
-                do isrc = 0, solver%dirside%dof - 1
-                  x0(dst, k, i + xinc, j) = x0(dst, k, i + xinc, j) + x0(src, k, i, j + 1 - yinc) * v(src, dst)
-                  src = src + 1
-                end do
-                dst = dst + 1
-              end do
-
-              do idst = 0, solver%dirside%dof - 1
-                x0(dst, k, i, j + yinc) = 0
-                src = 0
-                do isrc = 0, solver%dirtop%dof - 1
-                  x0(dst, k, i, j + yinc) = x0(dst, k, i, j + yinc) + x0(src, k, i, j) * v(src, dst)
-                  src = src + 1
-                end do
-                do isrc = 0, solver%dirside%dof - 1
-                  x0(dst, k, i, j + yinc) = x0(dst, k, i, j + yinc) + x0(src, k, i + 1 - xinc, j) * v(src, dst)
-                  src = src + 1
-                end do
-                do isrc = 0, solver%dirside%dof - 1
-                  x0(dst, k, i, j + yinc) = x0(dst, k, i, j + yinc) + x0(src, k, i, j + 1 - yinc) * v(src, dst)
-                  src = src + 1
-                end do
-                dst = dst + 1
-              end do
-
-            end do
-          end do
         end if
       end do
+
+      call edir_sweep(solver, dx, dy, coeffs, x)
       nullify (x0)
     end associate
 
@@ -645,7 +595,10 @@ contains
     integer(iintegers) :: ndivergences
     integer(iintegers), parameter :: max_divergences = 4
     character(len=default_str_len) :: ksp_type
-    integer(iintegers) :: niter_bcgs
+    integer(iintegers) :: niter_bcgs, ncolors
+    logical :: lgpu
+    type(t_sor) :: sor
+    real(ireals), pointer, contiguous, dimension(:, :, :, :) :: x, xold, b ! fields on the CPU or GPU, see sor_put_field
 
     x0 => null()
     xg => null()
@@ -750,7 +703,6 @@ contains
       v0(:, :, C%xs:C%xe, C%ys:C%ye) = vediff
       ! warm-start ghost from previous solution
       call fill_ghost(solver%comm, C, v0, ierr); call CHKERR(ierr)
-      call set_open_bc_diffuse(solver, v0)
 
       allocate (lvb(0:C%dof - 1, C%zs:C%ze, C%gxs:C%gxe, C%gys:C%gye)); lvb = zero
       lvb(:, :, C%xs:C%xe, C%ys:C%ye) = vb
@@ -761,58 +713,61 @@ contains
       ! -<prefix>initial_ksp_type: the same, but only for the first solve of a solution, i.e. without a previous one.
       ! The first solve is done with BiCGStab unless -<prefix>ksp_type is set,
       ! warm restarts with loose tolerances are cheaper with SOR
+      ! -<prefix>explicit_gpu: SOR on the GPU, also for the first solve.
+      ! BiCGStab only runs on the CPU, i.e. solves that explicitly ask for it are done there
+      lgpu = .false.
+      call get_petsc_opt(prefix, "-explicit_gpu", lgpu, lflg, ierr); call CHKERR(ierr)
       ksp_type = 'richardson'
       call get_petsc_opt(prefix, "-ksp_type", ksp_type, lflg, ierr); call CHKERR(ierr)
       if (solution%diff_ksp_residual_history(1) .lt. 0) then
-        if (.not. lflg) ksp_type = 'bcgs'
+        if (.not. lflg .and. .not. lgpu) ksp_type = 'bcgs'
         call get_petsc_opt(prefix, "-initial_ksp_type", ksp_type, lflg, ierr); call CHKERR(ierr)
       end if
+      if (trim(ksp_type) .eq. 'bcgs') lgpu = .false.
+      ! -<prefix>pc_sor_colors: order of the columns in a sweep, 1: one after the other, 2: checkerboard
+      ! 2 on the GPU and with several threads: it needs more iterations, but each sweep has only two parallel loops
+      call tenstr_cpu_max_threads(ncolors)
+      ncolors = merge(2_iintegers, i1, lgpu .or. ncolors .gt. 1)
+      call get_petsc_opt(prefix, "-pc_sor_colors", ncolors, lflg, ierr); call CHKERR(ierr)
+      if (ncolors .lt. 1 .or. ncolors .gt. 2) &
+        & call CHKERR(1_mpiint, '-'//trim(prefix)//'pc_sor_colors has to be 1 or 2, not '//toStr(ncolors))
+
+      call sor_init(solver, lgpu, ncolors, sor)
+      call ts_log_begin(solver%logs%gpu_put_fields, ierr); call CHKERR(ierr)
+      call sor_put_field(sor, v0, x)
+      call sor_put_field(sor, lvb, b)
+      call ts_log_end(solver%logs%gpu_put_fields, ierr); call CHKERR(ierr)
+      call exchange_boundary() ! sets the inflow at open boundaries
+
       if (trim(ksp_type) .eq. 'bcgs') then
-        call explicit_ediff_bicgstab(solver, prefix, lvb, v0, rtol, atol, maxiter, &
+        call explicit_ediff_bicgstab(solver, sor, prefix, b, x, rtol, atol, maxiter, &
           & lmonitor_residual, lconverged_reason, laccept_incomplete_solve, solution, niter_bcgs, ierr)
         call CHKERR(ierr)
         solution%Niter_diff = niter_bcgs
+      else
+        call sor_alloc_field(sor, xold) ! previous iterate
+        call sor_copy(sor, x, xold)
       end if
 
       sorloop: do iter = 1, maxiter
         if (trim(ksp_type) .eq. 'bcgs') exit sorloop
+        call ts_log_begin(solver%logs%ediff_sweep, ierr); call CHKERR(ierr)
         do isub = 1, sub_iter
-          ! ghost cells outside of the open domain edges, they feed the domain
-          if (solver%lopen_bc .and. solver%lopen_bc_2d) call diffuse_ghost_sweep(solver, lvb, v0)
-          if (modulo(iter + isub, 2) .eq. 0) then
-            call explicit_ediff_sor_sweep(&
-              & solver, &
-              & solver%diff2diff, &
-              & dx=[C%xs, C%xe, i1], &
-              & dy=[C%ys, C%ye, i1], &
-              & dz=[C%zs, C%ze - 1, i1], &
-              & omega=omega_adaptive, &
-              & b=lvb, x=v0)
-          else
-            call explicit_ediff_sor_sweep(&
-              & solver, &
-              & solver%diff2diff, &
-              & dx=[C%xe, C%xs, -i1], &
-              & dy=[C%ye, C%ys, -i1], &
-              & dz=[C%ze - 1, C%zs, -i1], &
-              & omega=omega_adaptive, &
-              & b=lvb, x=v0)
-          end if
+          call sor_sweep(sor, modulo(iter + isub, 2_iintegers) .eq. 0, omega_adaptive, b, x)
         end do
+        call ts_log_end(solver%logs%ediff_sweep, ierr); call CHKERR(ierr)
 
-        call exchange_diffuse_boundary(solver, v0, ierr); call CHKERR(ierr)
+        call exchange_boundary()
 
         ! Residual computations
         if (.not. lskip_residual) then
-          xg(0:C%dof - 1, C%zs:C%ze, C%xs:C%xe, C%ys:C%ye) => vediff
-          x0(0:C%dof - 1, C%zs:C%ze, C%gxs:C%gxe, C%gys:C%gye) => v0
-
-          residual(iter) = norm2_diff(xg, x0(:, :, C%xs:C%xe, C%ys:C%ye))
-
+          call ts_log_begin(solver%logs%ediff_norm, ierr); call CHKERR(ierr)
+          residual(iter) = sor_update_norm(sor, x, xold)
           call imp_allreduce_mean(solver%comm, residual(iter), residual_mean)
+          call ts_log_end(solver%logs%ediff_norm, ierr); call CHKERR(ierr)
           residual(iter) = residual_mean
 
-          ! Divergence guard: the iterate before this sweep is still in vediff, i.e. we can restore it without extra memory.
+          ! Divergence guard: the iterate before this sweep is still in xold, i.e. we can restore it.
           ! If the update blew up (non-finite or far above the best update so far), go back one iteration and continue
           ! with a fixed, under-relaxed omega; if it diverges again, halve omega. The negated comparison is also true for NaN.
           if (ldivergence_guard .and. iter .ge. 2) then
@@ -822,7 +777,7 @@ contains
                 call CHKERR(1_mpiint, trim(prefix)//' diverged '//toStr(ndivergences)//' times, last omega '// &
                   & toStr(omega_adaptive)//' (switch off the guard with -'//trim(prefix)//'pc_sor_divergence_guard 0)')
               end if
-              x0(:, :, C%xs:C%xe, C%ys:C%ye) = xg
+              call sor_copy(sor, xold, x)
               omega_adaptive = min(omega_adaptive, omega_diverged) * 0.5_ireals**(ndivergences - 1)
               omega_save = omega_adaptive
               lomega_frozen = .true.
@@ -832,16 +787,12 @@ contains
               end if
               residual(iter) = residual(iter - 1)
               residual_mean = residual(iter)
-              nullify (xg, x0)
-              call exchange_diffuse_boundary(solver, v0, ierr); call CHKERR(ierr)
-              xg(0:C%dof - 1, C%zs:C%ze, C%xs:C%xe, C%ys:C%ye) => vediff
-              x0(0:C%dof - 1, C%zs:C%ze, C%gxs:C%gxe, C%gys:C%gye) => v0
             end if
           end if
 
-          xg = x0(:, :, C%xs:C%xe, C%ys:C%ye)
-
-          nullify (xg, x0)
+          call ts_log_begin(solver%logs%ediff_norm, ierr); call CHKERR(ierr)
+          call sor_copy(sor, x, xold)
+          call ts_log_end(solver%logs%ediff_norm, ierr); call CHKERR(ierr)
 
           if (residual(1) .le. sqrt(tiny(residual))) then
             rel_residual = 0
@@ -914,6 +865,13 @@ contains
       end do sorloop
       if (trim(ksp_type) .ne. 'bcgs') solution%Niter_diff = min(iter, maxiter)
 
+      call ts_log_begin(solver%logs%gpu_get_fields, ierr); call CHKERR(ierr)
+      call sor_get_field(sor, x, v0)
+      call sor_get_field(sor, b)
+      if (trim(ksp_type) .ne. 'bcgs') call sor_free_field(sor, xold)
+      call ts_log_end(solver%logs%gpu_get_fields, ierr); call CHKERR(ierr)
+      call sor_destroy(sor)
+
       if (ladaptive_omega) solution%diff_sor_omega = omega_save
 
       xg(0:C%dof - 1, C%zs:C%ze, C%xs:C%xe, C%ys:C%ye) => vediff
@@ -939,435 +897,15 @@ contains
 
     solution%lchanged = .true.
     solution%lWm2_diff = .false.
+
+  contains
+
+    subroutine exchange_boundary()
+      call ts_log_begin(solver%logs%ediff_exchange, ierr); call CHKERR(ierr)
+      call sor_exchange(solver, sor, x, ierr); call CHKERR(ierr)
+      call ts_log_end(solver%logs%ediff_exchange, ierr); call CHKERR(ierr)
+    end subroutine
   end subroutine
-
-  subroutine exchange_diffuse_boundary(solver, v0, ierr)
-    class(t_solver), intent(in) :: solver
-    real(ireals), target, contiguous, intent(inout) :: v0(:, :, :, :)
-    integer(mpiint), intent(out) :: ierr
-
-    integer(mpiint), parameter :: tag_e = 1, tag_w = 2, tag_n = 3, tag_s = 4
-    integer(mpiint) :: neigh_s, neigh_e, neigh_w, neigh_n
-    integer(mpiint) :: requests(8), statuses(mpi_status_size, 8)
-    integer(iintegers) :: k, i, j, d1, d2, dof, idof
-
-    real(ireals), pointer :: x0(:, :, :, :)
-
-    real(ireals), allocatable :: mpi_send_bfr_e(:, :, :), mpi_send_bfr_n(:, :, :)
-    real(ireals), allocatable :: mpi_send_bfr_w(:, :, :), mpi_send_bfr_s(:, :, :)
-    real(ireals), allocatable :: mpi_recv_bfr_e(:, :, :), mpi_recv_bfr_n(:, :, :)
-    real(ireals), allocatable :: mpi_recv_bfr_w(:, :, :), mpi_recv_bfr_s(:, :, :)
-
-    logical :: lopen_w, lopen_e, lopen_s, lopen_n
-
-    x0 => null()
-
-    associate ( &
-        & C => solver%C_diff)
-
-      lopen_w = solver%lopen_bc_x .and. C%xs .eq. i0
-      lopen_e = solver%lopen_bc_x .and. C%xe + 1 .eq. C%glob_xm
-      lopen_s = solver%lopen_bc_y .and. C%ys .eq. i0
-      lopen_n = solver%lopen_bc_y .and. C%ye + 1 .eq. C%glob_ym
-
-      allocate ( &
-        & mpi_send_bfr_e(solver%diffside%dof / 2, C%zs:C%ze, C%gys:C%gye), &
-        & mpi_send_bfr_w(solver%diffside%dof / 2, C%zs:C%ze, C%gys:C%gye), &
-        & mpi_send_bfr_n(solver%diffside%dof / 2, C%zs:C%ze, C%gxs:C%gxe), &
-        & mpi_send_bfr_s(solver%diffside%dof / 2, C%zs:C%ze, C%gxs:C%gxe), &
-        & mpi_recv_bfr_e(solver%diffside%dof / 2, C%zs:C%ze, C%gys:C%gye), &
-        & mpi_recv_bfr_w(solver%diffside%dof / 2, C%zs:C%ze, C%gys:C%gye), &
-        & mpi_recv_bfr_n(solver%diffside%dof / 2, C%zs:C%ze, C%gxs:C%gxe), &
-        & mpi_recv_bfr_s(solver%diffside%dof / 2, C%zs:C%ze, C%gxs:C%gxe) &
-        & )
-      mpi_recv_bfr_e = zero; mpi_recv_bfr_w = zero
-      mpi_recv_bfr_n = zero; mpi_recv_bfr_s = zero
-
-      x0(0:C%dof - 1, C%zs:C%ze, C%gxs:C%gxe, C%gys:C%gye) => v0
-
-      neigh_s = int(C%neighbors(4), mpiint)
-      neigh_w = int(C%neighbors(10), mpiint)
-      neigh_e = int(C%neighbors(16), mpiint)
-      neigh_n = int(C%neighbors(22), mpiint)
-
-      call MPI_Irecv(mpi_recv_bfr_w, size(mpi_recv_bfr_w, kind=mpiint), &
-        & imp_ireals, neigh_w, tag_e, solver%comm, requests(1), ierr); call CHKERR(ierr)
-      call MPI_Irecv(mpi_recv_bfr_e, size(mpi_recv_bfr_e, kind=mpiint), &
-        & imp_ireals, neigh_e, tag_w, solver%comm, requests(2), ierr); call CHKERR(ierr)
-
-      call MPI_Irecv(mpi_recv_bfr_s, size(mpi_recv_bfr_s, kind=mpiint), &
-        & imp_ireals, neigh_s, tag_n, solver%comm, requests(3), ierr); call CHKERR(ierr)
-      call MPI_Irecv(mpi_recv_bfr_n, size(mpi_recv_bfr_n, kind=mpiint), &
-        & imp_ireals, neigh_n, tag_s, solver%comm, requests(4), ierr); call CHKERR(ierr)
-
-      ! Boundary exchanges
-      ! x direction scatters, east/west boundary
-      do j = C%gys, C%gye
-        do k = C%zs, C%ze
-          d1 = 1; d2 = 1
-          do idof = i0, solver%diffside%dof - 1
-            dof = solver%difftop%dof + idof
-            if (solver%diffside%is_inward(i1 + idof)) then ! to the right
-              mpi_send_bfr_e(d1, k, j) = x0(dof, k, C%xe + 1, j)
-              d1 = d1 + 1
-            else !leftward
-              mpi_send_bfr_w(d2, k, j) = x0(dof, k, C%xs, j)
-              d2 = d2 + 1
-            end if
-          end do
-        end do
-      end do
-      call MPI_Isend(mpi_send_bfr_w, size(mpi_send_bfr_w, kind=mpiint), &
-        & imp_ireals, neigh_w, tag_w, solver%comm, requests(5), ierr); call CHKERR(ierr)
-      call MPI_Isend(mpi_send_bfr_e, size(mpi_send_bfr_e, kind=mpiint), &
-        & imp_ireals, neigh_e, tag_e, solver%comm, requests(6), ierr); call CHKERR(ierr)
-
-      ! y direction scatters, south/north boundary
-      do i = C%gxs, C%gxe
-        do k = C%zs, C%ze
-          d1 = 1; d2 = 1
-          do idof = i0, solver%diffside%dof - 1
-            dof = solver%difftop%dof + solver%diffside%dof + idof
-            if (solver%diffside%is_inward(i1 + idof)) then ! forward
-              mpi_send_bfr_n(d1, k, i) = x0(dof, k, i, C%ye + 1)
-              d1 = d1 + 1
-            else ! backward
-              mpi_send_bfr_s(d2, k, i) = x0(dof, k, i, C%ys)
-              d2 = d2 + 1
-            end if
-          end do
-        end do
-      end do
-      call MPI_Isend(mpi_send_bfr_s, size(mpi_send_bfr_s, kind=mpiint), &
-        & imp_ireals, neigh_s, tag_s, solver%comm, requests(7), ierr); call CHKERR(ierr)
-      call MPI_Isend(mpi_send_bfr_n, size(mpi_send_bfr_n, kind=mpiint), &
-        & imp_ireals, neigh_n, tag_n, solver%comm, requests(8), ierr); call CHKERR(ierr)
-
-      call MPI_Waitall(8_mpiint, requests, statuses, ierr); call CHKERR(ierr)
-
-      ! receive buffers
-      do j = C%gys, C%gye
-        do k = C%zs, C%ze
-          d1 = 1; d2 = 1
-          do idof = i0, solver%diffside%dof - 1
-            dof = solver%difftop%dof + idof
-            ! the inflow at open domain edges is set by the open boundary condition
-            if (solver%diffside%is_inward(i1 + idof)) then ! to the right
-              if (.not. lopen_w) x0(dof, k, C%xs, j) = mpi_recv_bfr_w(d1, k, j)
-              d1 = d1 + 1
-            else ! leftward
-              if (.not. lopen_e) x0(dof, k, C%xe + 1, j) = mpi_recv_bfr_e(d2, k, j)
-              d2 = d2 + 1
-            end if
-          end do
-        end do
-      end do
-
-      do i = C%gxs, C%gxe
-        do k = C%zs, C%ze
-          d1 = 1; d2 = 1
-          do idof = i0, solver%diffside%dof - 1
-            dof = solver%difftop%dof + solver%diffside%dof + idof
-            if (solver%diffside%is_inward(i1 + idof)) then
-              if (.not. lopen_s) x0(dof, k, i, C%ys) = mpi_recv_bfr_s(d1, k, i)
-              d1 = d1 + 1
-            else
-              if (.not. lopen_n) x0(dof, k, i, C%ye + 1) = mpi_recv_bfr_n(d2, k, i)
-              d2 = d2 + 1
-            end if
-          end do
-        end do
-      end do
-
-      nullify (x0)
-    end associate
-
-    call set_open_bc_diffuse(solver, v0)
-    ierr = 0
-  end subroutine
-
-  !> @brief open boundaries for diffuse radiation without ghost cells (-pprts_open_bc_2d no): zero gradient across the domain edges
-  !> @details what enters an edge cell through the domain edge is what leaves this cell in the same direction,
-  !> i.e. the edge columns continue outwards but they do see their neighbours along the edge
-  subroutine set_open_bc_diffuse(solver, v0)
-    class(t_solver), intent(in) :: solver
-    real(ireals), target, contiguous, intent(inout) :: v0(:, :, :, :)
-
-    real(ireals), pointer :: x0(:, :, :, :)
-    integer(iintegers) :: idof, dof
-
-    if (.not. solver%lopen_bc) return
-    if (solver%lopen_bc_2d) return ! the ghost cells set the inflow, see diffuse_ghost_sweep
-
-    associate (C => solver%C_diff)
-      x0(0:C%dof - 1, C%zs:C%ze, C%gxs:C%gxe, C%gys:C%gye) => v0
-
-      if (solver%lopen_bc_x) then
-        do idof = i0, solver%diffside%dof - 1
-          dof = solver%difftop%dof + idof
-          if (solver%diffside%is_inward(i1 + idof)) then ! to the right, enters at the west edge
-            if (C%xs .eq. i0) x0(dof, :, C%xs, C%ys:C%ye) = x0(dof, :, C%xs + 1, C%ys:C%ye)
-          else ! leftward, enters at the east edge
-            if (C%xe + 1 .eq. C%glob_xm) x0(dof, :, C%xe + 1, C%ys:C%ye) = x0(dof, :, C%xe, C%ys:C%ye)
-          end if
-        end do
-      end if
-
-      if (solver%lopen_bc_y) then
-        do idof = i0, solver%diffside%dof - 1
-          dof = solver%difftop%dof + solver%diffside%dof + idof
-          if (solver%diffside%is_inward(i1 + idof)) then ! forward, enters at the south edge
-            if (C%ys .eq. i0) x0(dof, :, C%xs:C%xe, C%ys) = x0(dof, :, C%xs:C%xe, C%ys + 1)
-          else ! backward, enters at the north edge
-            if (C%ye + 1 .eq. C%glob_ym) x0(dof, :, C%xs:C%xe, C%ye + 1) = x0(dof, :, C%xs:C%xe, C%ye)
-          end if
-        end do
-      end if
-      nullify (x0)
-    end associate
-  end subroutine
-
-  !> @brief one pass through the diffuse ghost cells outside of all open domain edges and corners
-  !> @details the ghost cells continue the edge columns outwards (see alloc_coeff_diff2diff_ghost) and use the sources
-  !> of the edge cells. Across the domain edge, zero gradient: what enters a ghost cell from the outside is what it emits
-  !> in the same direction towards the domain. Along the edge, ghost cells see their neighbours,
-  !> at the corners the corner ghost cells.
-  subroutine diffuse_ghost_sweep(solver, b, x)
-    class(t_solver), intent(in) :: solver
-    real(ireals), target, contiguous, intent(in) :: b(:, :, :, :)
-    real(ireals), target, contiguous, intent(inout) :: x(:, :, :, :)
-
-    real(ireals), pointer :: x0(:, :, :, :), xb(:, :, :, :)
-    integer(iintegers) :: i, j
-
-    associate (C => solver%C_diff)
-      x0(0:C%dof - 1, C%zs:C%ze, C%gxs:C%gxe, C%gys:C%gye) => x
-      xb(0:C%dof - 1, C%zs:C%ze, C%gxs:C%gxe, C%gys:C%gye) => b
-
-      if (allocated(solver%diff2diff_ghost_w)) then
-        do j = C%ys, C%ye
-          call diffuse_ghost_column(solver, x0, xb, solver%diff2diff_ghost_w(:, :, j), C%xs - 1, j, i1, i0, 1_iintegers, &
-                                    0_iintegers)
-        end do
-      end if
-      if (allocated(solver%diff2diff_ghost_e)) then
-        do j = C%ys, C%ye
-          call diffuse_ghost_column(solver, x0, xb, solver%diff2diff_ghost_e(:, :, j), C%xe + 1, j, -i1, i0, 2_iintegers, &
-                                    0_iintegers)
-        end do
-      end if
-      if (allocated(solver%diff2diff_ghost_s)) then
-        do i = C%xs, C%xe
-          call diffuse_ghost_column(solver, x0, xb, solver%diff2diff_ghost_s(:, :, i), i, C%ys - 1, i0, i1, 0_iintegers, &
-                                    1_iintegers)
-        end do
-      end if
-      if (allocated(solver%diff2diff_ghost_n)) then
-        do i = C%xs, C%xe
-          call diffuse_ghost_column(solver, x0, xb, solver%diff2diff_ghost_n(:, :, i), i, C%ye + 1, i0, -i1, 0_iintegers, &
-                                    2_iintegers)
-        end do
-      end if
-      if (allocated(solver%diff2diff_ghost_sw)) &
-        & call diffuse_ghost_column(solver, x0, xb, solver%diff2diff_ghost_sw, C%xs - 1, C%ys - 1, i1, i1, 1_iintegers, 1_iintegers)
-      if (allocated(solver%diff2diff_ghost_se)) &
-       & call diffuse_ghost_column(solver, x0, xb, solver%diff2diff_ghost_se, C%xe + 1, C%ys - 1, -i1, i1, 2_iintegers, 1_iintegers)
-      if (allocated(solver%diff2diff_ghost_nw)) &
-       & call diffuse_ghost_column(solver, x0, xb, solver%diff2diff_ghost_nw, C%xs - 1, C%ye + 1, i1, -i1, 1_iintegers, 2_iintegers)
-      if (allocated(solver%diff2diff_ghost_ne)) &
-      & call diffuse_ghost_column(solver, x0, xb, solver%diff2diff_ghost_ne, C%xe + 1, C%ye + 1, -i1, -i1, 2_iintegers, 2_iintegers)
-      nullify (x0, xb)
-    end associate
-
-  end subroutine
-
-  !> @brief diffuse ghost column i,j, (di,dj) points to the edge column,
-  !> outer = 1: the outer face is the low face, 2: the high face, 0: none
-  subroutine diffuse_ghost_column(solver, x0, xb, coeffs, i, j, di, dj, outer_x, outer_y)
-    class(t_solver), intent(in) :: solver
-    real(ireals), intent(inout) :: x0(0:, solver%C_diff%zs:, solver%C_diff%gxs:, solver%C_diff%gys:)
-    real(ireals), intent(in) :: xb(0:, solver%C_diff%zs:, solver%C_diff%gxs:, solver%C_diff%gys:)
-    real(ireals), intent(in) :: coeffs(:, solver%C_diff%zs:)
-    integer(iintegers), intent(in) :: i, j, di, dj, outer_x, outer_y
-    integer(iintegers) :: k, idof
-
-    associate (C => solver%C_diff, atm => solver%atm)
-      do idof = 0, solver%difftop%dof - 1
-        if (solver%difftop%is_inward(i1 + idof)) x0(idof, C%zs, i, j) = x0(idof, C%zs, i + di, j + dj)
-      end do
-      do k = C%zs, C%ze - 1
-        call diffuse_ghost_cell(solver, x0, xb, coeffs(:, k), k, i, j, di, dj, outer_x, outer_y)
-      end do
-      do idof = 0, solver%difftop%dof - 1
-        if (.not. solver%difftop%is_inward(i1 + idof)) then
-          x0(idof, C%ze, i, j) = xb(idof, C%ze, i + di, j + dj) &
-                             & + x0(diff_inv_dof(solver, idof), C%ze, i, j) * atm%albedo(i + di, j + dj)
-        end if
-      end do
-      do k = C%ze - 1, C%zs, -1
-        call diffuse_ghost_cell(solver, x0, xb, coeffs(:, k), k, i, j, di, dj, outer_x, outer_y)
-      end do
-    end associate
-  end subroutine
-
-  !> @brief diffuse ghost cell, see diffuse_ghost_column
-  subroutine diffuse_ghost_cell(solver, x0, xb, coeff, k, i, j, di, dj, outer_x, outer_y)
-    class(t_solver), intent(in) :: solver
-    real(ireals), intent(inout) :: x0(0:, solver%C_diff%zs:, solver%C_diff%gxs:, solver%C_diff%gys:)
-    real(ireals), intent(in) :: xb(0:, solver%C_diff%zs:, solver%C_diff%gxs:, solver%C_diff%gys:)
-    real(ireals), intent(in) :: coeff(:)
-    integer(iintegers), intent(in) :: k, i, j, di, dj, outer_x, outer_y
-
-    integer(iintegers) :: d, s, n, p, q, r, ntop, nside, ndof, ak
-    integer(iintegers), allocatable, dimension(:) :: kin, iin, jin, kout, iout, jout, idx
-    logical, allocatable :: lself(:)
-    real(ireals), allocatable :: c(:, :), xin(:), xout(:), A(:, :), rhs(:)
-    real(ireals) :: f
-
-    ntop = solver%difftop%dof
-    nside = solver%diffside%dof
-    ndof = solver%C_diff%dof
-    ak = atmk(solver%atm, k)
-
-    if (solver%atm%l1d(ak)) then
-      do d = 0, ntop - 1
-        if (solver%difftop%is_inward(i1 + d)) then
-          x0(d, k + 1, i, j) = xb(d, k + 1, i + di, j + dj) &
-            & + x0(d, k, i, j) * solver%atm%a11(ak, i + di, j + dj) &
-            & + x0(diff_inv_dof(solver, d), k + 1, i, j) * solver%atm%a12(ak, i + di, j + dj)
-        else
-          x0(d, k, i, j) = xb(d, k, i + di, j + dj) &
-            & + x0(d, k + 1, i, j) * solver%atm%a11(ak, i + di, j + dj) &
-            & + x0(diff_inv_dof(solver, d), k, i, j) * solver%atm%a12(ak, i + di, j + dj)
-        end if
-      end do
-      return
-    end if
-
-    ! where each stream enters and leaves the ghost cell
-    allocate (kin(0:ndof - 1), source=k)
-    allocate (kout(0:ndof - 1), source=k)
-    allocate (iin(0:ndof - 1), source=i)
-    allocate (iout(0:ndof - 1), source=i)
-    allocate (jin(0:ndof - 1), source=j)
-    allocate (jout(0:ndof - 1), source=j)
-    allocate (lself(0:ndof - 1), source=.false.)
-    do d = 0, ntop - 1
-      if (solver%difftop%is_inward(i1 + d)) then
-        kout(d) = k + 1
-      else
-        kin(d) = k + 1
-      end if
-    end do
-    do s = 0, nside - 1
-      d = ntop + s
-      if (solver%diffside%is_inward(i1 + s)) then ! to the right
-        iout(d) = i + 1
-        lself(d) = outer_x .eq. 1
-      else
-        iin(d) = i + 1
-        lself(d) = outer_x .eq. 2
-      end if
-      d = ntop + nside + s
-      if (solver%diffside%is_inward(i1 + s)) then ! forward
-        jout(d) = j + 1
-        lself(d) = outer_y .eq. 1
-      else
-        jin(d) = j + 1
-        lself(d) = outer_y .eq. 2
-      end if
-    end do
-
-    allocate (c(0:ndof - 1, 0:ndof - 1), xin(0:ndof - 1), xout(0:ndof - 1))
-    c = reshape(coeff, [ndof, ndof]) ! dim(src, dst)
-    xin = zero
-    do d = 0, ndof - 1
-      if (.not. lself(d)) xin(d) = x0(d, kin(d), iin(d), jin(d))
-    end do
-
-    ! streams that enter through the outer faces are equal to the ones that leave towards the domain
-    n = count(lself)
-    if (n .gt. 0) then
-      allocate (idx(n), A(n, n), rhs(n))
-      p = 0
-      do d = 0, ndof - 1
-        if (lself(d)) then
-          p = p + 1
-          idx(p) = d
-        end if
-      end do
-      do p = 1, n
-        rhs(p) = xb(idx(p), kout(idx(p)), iout(idx(p)) + di, jout(idx(p)) + dj)
-        do d = 0, ndof - 1
-          if (.not. lself(d)) rhs(p) = rhs(p) + xin(d) * c(d, idx(p))
-        end do
-        do q = 1, n
-          A(p, q) = -c(idx(q), idx(p))
-        end do
-        A(p, p) = A(p, p) + one
-      end do
-      do r = 1, n ! gaussian elimination, the system is diagonally dominant
-        do q = r + 1, n
-          f = A(q, r) / A(r, r)
-          A(q, r:n) = A(q, r:n) - f * A(r, r:n)
-          rhs(q) = rhs(q) - f * rhs(r)
-        end do
-      end do
-      do r = n, 1, -1
-        do q = r + 1, n
-          rhs(r) = rhs(r) - A(r, q) * rhs(q)
-        end do
-        rhs(r) = rhs(r) / A(r, r)
-      end do
-      do p = 1, n
-        xin(idx(p)) = rhs(p)
-      end do
-    end if
-
-    xout = matmul(xin, c)
-    do d = 0, ndof - 1
-      ! what leaves through the outer face on the high side has no place in the array and is not needed
-      if (iout(d) .gt. solver%C_diff%gxe .or. jout(d) .gt. solver%C_diff%gye) cycle
-      x0(d, kout(d), iout(d), jout(d)) = xb(d, kout(d), iout(d) + di, jout(d) + dj) + xout(d)
-    end do
-  end subroutine
-
-  !> @brief 2-norm of a - b, accumulated in double precision:
-  !> in single precision, a sum stagnates once it is 2**24 times larger than the terms, i.e. for large domains
-  pure function norm2_diff(a, b) result(r)
-    real(ireals), intent(in) :: a(:, :, :, :), b(:, :, :, :)
-    real(ireals) :: r
-    real(ireal_dp) :: s
-    integer(iintegers) :: l, k, i, j
-    s = 0
-    do j = 1, size(a, 4)
-      do i = 1, size(a, 3)
-        do k = 1, size(a, 2)
-          do l = 1, size(a, 1)
-            s = s + (real(a(l, k, i, j), ireal_dp) - b(l, k, i, j))**2
-          end do
-        end do
-      end do
-    end do
-    r = real(sqrt(s), ireals)
-  end function
-
-  !> @brief returns the diffuse dof that is the same stream but the opposite direction
-  pure function diff_inv_dof(solver, dof) result(inv_dof)
-    class(t_solver), intent(in) :: solver
-    integer(iintegers), intent(in) :: dof
-    integer(iintegers) :: inv_dof, inc
-    if (solver%difftop%is_inward(1)) then ! starting with downward streams
-      inc = 1
-    else
-      inc = -1
-    end if
-    if (solver%difftop%is_inward(i1 + dof)) then ! downward stream
-      inv_dof = dof + inc
-    else
-      inv_dof = dof - inc
-    end if
-  end function
 
   !> @brief BiCGStab acceleration of the SOR iteration for the diffuse system
   !> @details One SOR iteration (ghost columns at open boundaries, pc_sor_its sweeps with alternating directions and
@@ -1381,9 +919,10 @@ contains
   !> -<prefix>initial_ksp_type richardson keeps SOR for the first solve as well.
   !> -<prefix>pc_sor_its (default 8), -<prefix>pc_sor_omega (default 1)
   !> One iteration costs 2 * pc_sor_its SOR sweeps, plus pc_sor_its for the initial residual.
-  subroutine explicit_ediff_bicgstab(solver, prefix, b, x, rtol, atol, maxiter, &
+  subroutine explicit_ediff_bicgstab(solver, sor, prefix, b, x, rtol, atol, maxiter, &
       & lmonitor_residual, lconverged_reason, laccept_incomplete_solve, solution, niter, ierr)
     class(t_solver), intent(inout) :: solver
+    type(t_sor), intent(in) :: sor
     character(len=*), intent(in) :: prefix
     real(ireals), contiguous, intent(in) :: b(:, :, :, :)
     real(ireals), contiguous, intent(inout) :: x(:, :, :, :)
@@ -1399,7 +938,6 @@ contains
     real(ireals) :: rnorm, rnorm0
     real(ireal_dp) :: dots(3)
     integer(iintegers) :: iter, pc_its, nhist
-    integer(iintegers) :: ilo, ihi, jlo, jhi ! range of the ghosted arrays that enters inner products
     logical :: lflg, lconverged
 
     ierr = 0
@@ -1409,30 +947,21 @@ contains
     call get_petsc_opt(prefix, "-pc_sor_omega", omega_pc, lflg, ierr); call CHKERR(ierr)
     nhist = size(solution%diff_ksp_residual_history, kind=iintegers)
 
-    associate (C => solver%C_diff)
-      ilo = 2; ihi = size(x, 3) - 1
-      jlo = 2; jhi = size(x, 4) - 1
-      if (solver%lopen_bc_x .and. C%xs .eq. i0) ilo = 1
-      if (solver%lopen_bc_x .and. C%xe + 1 .eq. C%glob_xm) ihi = size(x, 3)
-      if (solver%lopen_bc_y .and. C%ys .eq. i0) jlo = 1
-      if (solver%lopen_bc_y .and. C%ye + 1 .eq. C%glob_ym) jhi = size(x, 4)
-    end associate
-
     allocate (r, rhat, p, v, t, mold=x)
     allocate (b0, mold=x); b0 = zero
 
     ! r = phi(x) - x
-    r = x
+    call sor_copy(sor, x, r)
     call sor_iteration(b, r)
-    r = r - x
-    rhat = r
-    p = zero
-    v = zero
+    call sor_axpby(sor, -one, x, one, r)
+    call sor_copy(sor, r, rhat)
+    call sor_copy(sor, b0, p)
+    call sor_copy(sor, b0, v)
     alpha = one
     omg = one
     rho_old = one
 
-    dots(1:2) = local_dots(r, r, rhat, r)
+    dots(1:2) = [sor_dot(solver, sor, r, r), sor_dot(solver, sor, rhat, r)]
     call allreduce_dots(dots(1:2))
     rnorm0 = real(sqrt(dots(1)), ireals)
     rnorm = rnorm0
@@ -1452,10 +981,10 @@ contains
       end if
 
       if (abs(rho) .le. tiny(rho)) then ! breakdown: restart with the current residual as shadow residual
-        rhat = r
-        p = zero
-        v = zero
-        dots(1:1) = local_dots(r, r)
+        call sor_copy(sor, r, rhat)
+        call sor_copy(sor, b0, p)
+        call sor_copy(sor, b0, v)
+        dots(1) = sor_dot(solver, sor, r, r)
         call allreduce_dots(dots(1:1))
         rho = real(dots(1), ireals)
         alpha = one; omg = one; rho_old = one
@@ -1463,18 +992,19 @@ contains
       end if
 
       beta = (rho / rho_old) * (alpha / omg)
-      p = r + beta * (p - omg * v)
+      call sor_axpby(sor, -omg, v, one, p)
+      call sor_axpby(sor, one, r, beta, p) ! p = r + beta * (p - omg * v)
       call matmult(p, v)
 
-      dots(1:1) = local_dots(rhat, v)
+      dots(1) = sor_dot(solver, sor, rhat, v)
       call allreduce_dots(dots(1:1))
       alpha = rho / real(dots(1), ireals)
 
-      x = x + alpha * p
-      r = r - alpha * v ! r holds s from here on
+      call sor_axpby(sor, alpha, p, one, x)
+      call sor_axpby(sor, -alpha, v, one, r) ! r holds s from here on
       call matmult(r, t)
 
-      dots = local_dots(t, r, t, t, r, r)
+      dots = [sor_dot(solver, sor, t, r), sor_dot(solver, sor, t, t), sor_dot(solver, sor, r, r)]
       call allreduce_dots(dots)
       rnorm = real(sqrt(dots(3)), ireals)
       if (dots(2) .gt. 0) then
@@ -1486,10 +1016,10 @@ contains
       if (rnorm .lt. atol .or. rnorm / rnorm0 .lt. rtol .or. omg .eq. zero) then ! s is small enough, x is done
         lconverged = .true.
       else
-        x = x + omg * r
-        r = r - omg * t
+        call sor_axpby(sor, omg, r, one, x)
+        call sor_axpby(sor, -omg, t, one, r)
         rho_old = rho
-        dots(1:2) = local_dots(r, r, rhat, r)
+        dots(1:2) = [sor_dot(solver, sor, r, r), sor_dot(solver, sor, rhat, r)]
         call allreduce_dots(dots(1:2))
         rnorm = real(sqrt(dots(1)), ireals)
         rho = real(dots(2), ireals)
@@ -1518,9 +1048,9 @@ contains
     subroutine matmult(xin, y)
       real(ireals), contiguous, intent(in) :: xin(:, :, :, :)
       real(ireals), contiguous, intent(inout) :: y(:, :, :, :)
-      y = xin
+      call sor_copy(sor, xin, y)
       call sor_iteration(b0, y)
-      y = xin - y
+      call sor_axpby(sor, one, xin, -one, y)
     end subroutine
 
     !> one SOR iteration in place, as in the loop of explicit_ediff, but with fixed omega
@@ -1528,191 +1058,21 @@ contains
       real(ireals), contiguous, intent(in) :: bb(:, :, :, :)
       real(ireals), contiguous, intent(inout) :: xx(:, :, :, :)
       integer(iintegers) :: isweep
-      associate (C => solver%C_diff)
-        do isweep = 1, pc_its
-          if (solver%lopen_bc .and. solver%lopen_bc_2d) call diffuse_ghost_sweep(solver, bb, xx)
-          if (modulo(isweep, 2_iintegers) .eq. 1) then
-            call explicit_ediff_sor_sweep(solver, solver%diff2diff, &
-              & dx=[C%xs, C%xe, i1], dy=[C%ys, C%ye, i1], dz=[C%zs, C%ze - 1, i1], &
-              & omega=omega_pc, b=bb, x=xx)
-          else
-            call explicit_ediff_sor_sweep(solver, solver%diff2diff, &
-              & dx=[C%xe, C%xs, -i1], dy=[C%ye, C%ys, -i1], dz=[C%ze - 1, C%zs, -i1], &
-              & omega=omega_pc, b=bb, x=xx)
-          end if
-          call exchange_diffuse_boundary(solver, xx, ierr); call CHKERR(ierr)
-        end do
-      end associate
-    end subroutine
-
-    !> local parts of inner products of pairs of vectors, accumulated in double precision
-    function local_dots(a1, b1, a2, b2, a3, b3) result(d)
-      real(ireals), contiguous, intent(in) :: a1(:, :, :, :), b1(:, :, :, :)
-      real(ireals), contiguous, intent(in), optional :: a2(:, :, :, :), b2(:, :, :, :), a3(:, :, :, :), b3(:, :, :, :)
-      real(ireal_dp), allocatable :: d(:)
-      integer(iintegers) :: n, k, i, j, l
-      n = 1
-      if (present(a2)) n = 2
-      if (present(a3)) n = 3
-      allocate (d(n), source=0._ireal_dp)
-      do j = jlo, jhi
-        do i = ilo, ihi
-          do k = 1, size(a1, 2)
-            do l = 1, size(a1, 1)
-              d(1) = d(1) + real(a1(l, k, i, j), ireal_dp) * b1(l, k, i, j)
-              if (n .ge. 2) d(2) = d(2) + real(a2(l, k, i, j), ireal_dp) * b2(l, k, i, j)
-              if (n .ge. 3) d(3) = d(3) + real(a3(l, k, i, j), ireal_dp) * b3(l, k, i, j)
-            end do
-          end do
-        end do
+      do isweep = 1, pc_its
+        call ts_log_begin(solver%logs%ediff_sweep, ierr); call CHKERR(ierr)
+        call sor_sweep(sor, modulo(isweep, 2_iintegers) .eq. 1, omega_pc, bb, xx)
+        call ts_log_end(solver%logs%ediff_sweep, ierr); call CHKERR(ierr)
+        call ts_log_begin(solver%logs%ediff_exchange, ierr); call CHKERR(ierr)
+        call sor_exchange(solver, sor, xx, ierr); call CHKERR(ierr)
+        call ts_log_end(solver%logs%ediff_exchange, ierr); call CHKERR(ierr)
       end do
-    end function
+    end subroutine
 
     subroutine allreduce_dots(d)
       real(ireal_dp), intent(inout) :: d(:)
       call MPI_Allreduce(MPI_IN_PLACE, d, size(d, kind=mpiint), imp_real_dp, MPI_SUM, solver%comm, ierr)
       call CHKERR(ierr)
     end subroutine
-  end subroutine
-
-  subroutine explicit_ediff_sor_sweep(solver, coeffs, dx, dy, dz, omega, b, x)
-    class(t_solver), intent(inout) :: solver
-    real(ireals), target, intent(in) :: coeffs(:, :, :, :)
-    integer(iintegers), dimension(3), intent(in) :: dx, dy, dz ! start, end, increment for each dimension
-    real(ireals), intent(in) :: omega
-    real(ireals), target, contiguous, intent(in) :: b(:, :, :, :)
-    real(ireals), target, contiguous, intent(inout) :: x(:, :, :, :)
-
-    real(ireals), pointer, dimension(:, :, :, :) :: x0, xb
-    integer(iintegers) :: k, i, j
-    integer(iintegers) :: idst, isrc, src, dst
-    real(ireals), pointer :: v(:, :) ! dim(src, dst)
-    integer(iintegers) :: mdst
-
-    real(ireals) :: sigma
-    integer(iintegers) :: ntop, nside
-    integer(iintegers), allocatable :: soff(:) ! offset (0 or 1) of the incoming face of each stream along its axis
-    real(ireals), allocatable :: xin(:)        ! incoming streams of a box
-
-    x0 => null()
-    xb => null()
-
-    associate ( &
-        & atm => solver%atm, &
-        & C => solver%C_diff)
-
-      x0(0:C%dof - 1, C%zs:C%ze, C%gxs:C%gxe, C%gys:C%gye) => x
-      xb(0:C%dof - 1, C%zs:C%ze, C%gxs:C%gxe, C%gys:C%gye) => b
-
-      ntop = solver%difftop%dof
-      nside = solver%diffside%dof
-      allocate (soff(0:C%dof - 1), xin(0:C%dof - 1))
-      do isrc = 0, ntop - 1
-        soff(isrc) = merge(0_iintegers, 1_iintegers, solver%difftop%is_inward(i1 + isrc))
-      end do
-      do isrc = 0, nside - 1
-        soff(ntop + isrc) = merge(0_iintegers, 1_iintegers, solver%diffside%is_inward(i1 + isrc))
-        soff(ntop + nside + isrc) = soff(ntop + isrc)
-      end do
-
-      if (dz(3) .lt. 0) then ! if going from bottom to top, we do it here at the beginning
-        do j = dy(1), dy(2), dy(3)
-          do i = dx(1), dx(2), dx(3)
-            do idst = 0, solver%difftop%dof - 1
-              if (.not. solver%difftop%is_inward(i1 + idst)) then ! Eup
-                x0(idst, C%ze, i, j) = xb(idst, C%ze, i, j) + &
-                  & x0(inv_dof(idst), C%ze, i, j) * atm%albedo(i, j)
-              end if
-            end do
-          end do
-        end do
-      end if
-
-      ! forward sweep through v0
-      do j = dy(1), dy(2), dy(3)
-        do i = dx(1), dx(2), dx(3)
-          do k = dz(1), dz(2), dz(3)
-            if (atm%l1d(atmk(atm, k))) then
-              do idst = 0, solver%difftop%dof - 1
-                if (solver%difftop%is_inward(i1 + idst)) then ! edn
-                  x0(idst, k + i1, i, j) = xb(idst, k + 1, i, j) + &
-                    & x0(idst, k, i, j) * atm%a11(atmk(atm, k), i, j) + &
-                    & x0(inv_dof(idst), k + i1, i, j) * atm%a12(atmk(atm, k), i, j)
-                else ! eup
-                  x0(idst, k, i, j) = xb(idst, k, i, j) + &
-                    & x0(idst, k + i1, i, j) * atm%a11(atmk(atm, k), i, j) + &
-                    & x0(inv_dof(idst), k, i, j) * atm%a12(atmk(atm, k), i, j)
-                end if
-              end do
-            else
-
-              v(0:C%dof - 1, 0:C%dof - 1) => coeffs(1:C%dof**2, k - C%zs + 1, i - C%xs + 1, j - C%ys + 1)
-
-              ! gather the incoming streams of the box into a contiguous vector; sources (incoming faces) and
-              ! destinations (outgoing faces) never share a memory location, so this is identical to updating in place
-              do src = 0, ntop - 1
-                xin(src) = x0(src, k + soff(src), i, j)
-              end do
-              do src = ntop, ntop + nside - 1
-                xin(src) = x0(src, k, i + soff(src), j)
-              end do
-              do src = ntop + nside, C%dof - 1
-                xin(src) = x0(src, k, i, j + soff(src))
-              end do
-
-              do dst = 0, ntop - 1
-                mdst = k + 1 - soff(dst)
-                sigma = dot_product(xin, v(:, dst))
-                x0(dst, mdst, i, j) = (one - omega) * x0(dst, mdst, i, j) + omega * (xb(dst, mdst, i, j) + sigma)
-              end do
-              do dst = ntop, ntop + nside - 1
-                mdst = i + 1 - soff(dst)
-                sigma = dot_product(xin, v(:, dst))
-                x0(dst, k, mdst, j) = (one - omega) * x0(dst, k, mdst, j) + omega * (xb(dst, k, mdst, j) + sigma)
-              end do
-              do dst = ntop + nside, C%dof - 1
-                mdst = j + 1 - soff(dst)
-                sigma = dot_product(xin, v(:, dst))
-                x0(dst, k, i, mdst) = (one - omega) * x0(dst, k, i, mdst) + omega * (xb(dst, k, i, mdst) + sigma)
-              end do
-
-            end if ! endif l1d
-          end do
-        end do
-      end do
-
-      if (dz(3) .gt. 0) then ! if going from top to bottom, we do it here
-        do j = dy(1), dy(2), dy(3)
-          do i = dx(1), dx(2), dx(3)
-            do idst = 0, solver%difftop%dof - 1
-              if (.not. solver%difftop%is_inward(i1 + idst)) then ! Eup
-                x0(idst, C%ze, i, j) = xb(idst, C%ze, i, j) + &
-                  & x0(inv_dof(idst), C%ze, i, j) * atm%albedo(i, j)
-              end if
-            end do
-          end do
-        end do
-      end if
-
-      nullify (x0, xb)
-    end associate
-
-  contains
-
-    pure function inv_dof(dof) ! returns the dof that is the same stream but the opposite direction
-      integer(iintegers), intent(in) :: dof
-      integer(iintegers) :: inv_dof, inc
-      if (solver%difftop%is_inward(1)) then ! starting with downward streams
-        inc = 1
-      else
-        inc = -1
-      end if
-      if (solver%difftop%is_inward(i1 + dof)) then ! downward stream
-        inv_dof = dof + inc
-      else
-        inv_dof = dof - inc
-      end if
-    end function
   end subroutine
 
   !> Fill ghost cells of v from neighboring MPI ranks.

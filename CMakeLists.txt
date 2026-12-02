@@ -494,6 +494,35 @@ set (CMAKE_ARCHIVE_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib CACHE PATH "Output d
 set (CMAKE_LIBRARY_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/lib CACHE PATH "Output directory for Dohp libraries")
 set (CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin CACHE PATH "Output directory for Dohp executables")
 
+# The kernels of the explicit solver, src/pprts_explicit_kernels.F90, are compiled twice, for the CPU and for the GPU.
+# GPU (-solar_diff_explicit_gpu, -thermal_diff_explicit_gpu, -pprts_gpu_coeffs):
+# Only these kernels are compiled with this compiler. If it is empty, the normal compiler is used and they run on the CPU.
+# The runtime libraries of the compiler (e.g. NVIDIA HPC SDK) are needed to link and to run the programs,
+# which also have to use the same HDF5 library as netCDF, if necessary, set HDF5_ROOT and HDF5_DIR
+set(GPU_Fortran_COMPILER "" CACHE STRING "Compiler for the OpenMP offloading kernels, e.g. nvfortran")
+set(GPU_Fortran_FLAGS "-O3 -mp=gpu -Mlarge_arrays" CACHE STRING "Flags for GPU_Fortran_COMPILER, e.g. add -gpu=cc90")
+if(GPU_Fortran_COMPILER)
+  set(TENSTR_GPU_LIB ${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libtenstream_gpu.so)
+  list(APPEND EXTLIB ${TENSTR_GPU_LIB})
+  list(APPEND CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
+endif()
+
+# OpenMP threads for hybrid OpenMP/MPI runs, set OMP_NUM_THREADS.
+# Only the files with parallel loops are compiled with OpenMP: the kernels of the explicit solver and ecckd.
+# A program can only use one OpenMP runtime, i.e. with GPUs, the threads have to use the one of the GPU compiler.
+# That of the NVIDIA HPC SDK also works for code that was compiled with gfortran
+option(ENABLE_OPENMP "OpenMP threads in the explicit solver and ecckd" OFF)
+if(ENABLE_OPENMP)
+  find_package(OpenMP REQUIRED COMPONENTS Fortran)
+  if(GPU_Fortran_COMPILER)
+    get_filename_component(_gpu_bindir "${GPU_Fortran_COMPILER}" DIRECTORY)
+    find_library(GPU_OpenMP_LIBRARY nvomp HINTS "${_gpu_bindir}/../lib" ENV LD_LIBRARY_PATH REQUIRED)
+    list(APPEND EXTLIB ${GPU_OpenMP_LIBRARY})
+  else()
+    list(APPEND EXTLIB ${OpenMP_Fortran_LIBRARIES})
+  endif()
+endif()
+
 # Install Fortran *.mod files into include dir
 set(CMAKE_Fortran_MODULE_DIRECTORY ${CMAKE_BINARY_DIR}/include )
 install(DIRECTORY ${CMAKE_Fortran_MODULE_DIRECTORY}/ DESTINATION include)
