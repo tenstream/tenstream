@@ -28,7 +28,8 @@ module m_tenstream_interpolation
 
   private
   public :: interp_4d, interp_4d_recursive, interp_2d, &
-            interp_1d, interp_vec_simplex_nd, interp_vec_reduce_trailing_dims
+            interp_1d, interp_vec_simplex_nd, interp_vec_reduce_trailing_dims, &
+            interpolation_lattice_snapping
 
   ! a has the bounds on axes
   ! t has the distance weights

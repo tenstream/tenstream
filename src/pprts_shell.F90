@@ -33,15 +33,21 @@ module m_pprts_shell
 
   use m_pprts_base, only: &
     & atmk, &
+    & inv_dof, &
     & t_coord, &
     & t_pprts_shell_ctx, &
     & t_solver
 
   use m_pprts_explicit, only: &
-    & exchange_diffuse_boundary, &
     & exchange_direct_boundary, &
-    & explicit_ediff_sor_sweep, &
     & explicit_edir_forward_sweep
+
+  use m_pprts_sor, only: &
+    & sor_destroy, &
+    & sor_exchange, &
+    & sor_init, &
+    & sor_sweep, &
+    & t_sor
 
   use m_petsc_helpers, only: &
     getVecPointer, restoreVecPointer
@@ -419,10 +425,11 @@ contains
               do idst = 0, solver%difftop%dof - 1
                 if (solver%difftop%is_inward(i1 + idst)) then ! edn
                   xb(idst, k + i1, i, j) = xb(idst, k + i1, i, j) - xx(idst, k, i, j) * atm%a11(atmk(atm, k), i, j)
-                  xb(idst, k + i1, i, j) = xb(idst, k + i1, i, j) - xx(inv_dof(idst), k + i1, i, j) * atm%a12(atmk(atm, k), i, j)
+                  xb(idst, k + i1, i, j) = xb(idst, k + i1, i, j) - xx(inv_dof(solver%difftop, idst), k + i1, i, j) &
+                                          & * atm%a12(atmk(atm, k), i, j)
                 else ! eup
                   xb(idst, k, i, j) = xb(idst, k, i, j) - xx(idst, k + i1, i, j) * atm%a11(atmk(atm, k), i, j)
-                  xb(idst, k, i, j) = xb(idst, k, i, j) - xx(inv_dof(idst), k, i, j) * atm%a12(atmk(atm, k), i, j)
+                  xb(idst, k, i, j) = xb(idst, k, i, j) - xx(inv_dof(solver%difftop, idst), k, i, j) * atm%a12(atmk(atm, k), i, j)
                 end if
               end do
 
@@ -500,7 +507,7 @@ contains
           ! Albedo:
           do idst = 0, solver%difftop%dof - 1
             if (.not. solver%difftop%is_inward(i1 + idst)) then ! Eup
-              xb(idst, C%ze, i, j) = xb(idst, C%ze, i, j) - xx(inv_dof(idst), C%ze, i, j) * solver%atm%albedo(i, j)
+              xb(idst, C%ze, i, j) = xb(idst, C%ze, i, j) - xx(inv_dof(solver%difftop, idst), C%ze, i, j) * solver%atm%albedo(i, j)
             end if
           end do
 
@@ -523,21 +530,6 @@ contains
     call PetscObjectViewFromOptions(PetscObjectCast(b), PETSC_NULL_OBJECT, "-show_shell_rb", ierr); call CHKERR(ierr)
 
     ierr = 0
-  contains
-    pure function inv_dof(dof) ! returns the dof that is the same stream but the opposite direction
-      integer(iintegers), intent(in) :: dof
-      integer(iintegers) :: inv_dof, inc
-      if (solver%difftop%is_inward(1)) then ! starting with downward streams
-        inc = 1
-      else
-        inc = -1
-      end if
-      if (solver%difftop%is_inward(i1 + dof)) then ! downward stream
-        inv_dof = dof + inc
-      else
-        inv_dof = dof - inc
-      end if
-    end function
   end subroutine
 
   !> @brief define the matsor function for diff2diff computations (used for MatShell)
@@ -559,6 +551,7 @@ contains
     real(ireals), pointer, dimension(:, :, :, :) :: xx, xg, xb
     real(ireals), pointer, dimension(:) :: xx1d, xg1d, xb1d
 
+    type(t_sor) :: sor
     integer(iintegers) :: i_its, i_lits
     logical :: lsweep_forward, lsweep_backward, lsweep_symmetric, lzero_initial_guess
 
@@ -602,36 +595,21 @@ contains
       call getVecPointer(C%da, lx, xx1d, xx)
       call getVecPointer(C%da, lb, xb1d, xb, readonly=.true.)
 
+      call sor_init(solver, .false., i1, sor)
       do i_its = 1, its
 
         do i_lits = 1, lits
-          if (lsweep_forward .or. lsweep_symmetric) then
-            call explicit_ediff_sor_sweep(&
-              & solver, &
-              & solver%diff2diff, &
-              & dx=[C%xs, C%xe, i1], &
-              & dy=[C%ys, C%ye, i1], &
-              & dz=[C%zs, C%ze - 1, i1], &
-              & omega=omega, &
-              & b=xb, x=xx)
-          end if
-          if (lsweep_backward .or. lsweep_symmetric) then
-            call explicit_ediff_sor_sweep(&
-              & solver, &
-              & solver%diff2diff, &
-              & dx=[C%xe, C%xs, -i1], &
-              & dy=[C%ye, C%ys, -i1], &
-              & dz=[C%ze - 1, C%zs, -i1], &
-              & omega=omega, &
-              & b=xb, x=xx)
-          end if
+          if (lsweep_forward .or. lsweep_symmetric) call sor_sweep(sor, .true., omega, xb, xx)
+          if (lsweep_backward .or. lsweep_symmetric) call sor_sweep(sor, .false., omega, xb, xx)
         end do
 
-        call exchange_diffuse_boundary(solver, xx, ierr); call CHKERR(ierr)
+        call sor_exchange(solver, sor, xx, ierr); call CHKERR(ierr)
 
         ! update global solution vec
         xg = xx(:, :, C%xs:C%xe, C%ys:C%ye)
       end do
+
+      call sor_destroy(sor)
 
       call restoreVecPointer(C%da, lb, xb1d, xb, readonly=.true.)
       call restoreVecPointer(C%da, lx, xx1d, xx)

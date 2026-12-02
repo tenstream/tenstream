@@ -111,6 +111,7 @@ module m_pprts
     & halo_fill_5pt, &
     & halo_fill_edir, &
     & halo_fill_ediff, &
+    & inv_dof, &
     & deallocate_diff2diff_ghost, &
     & halo_reduce_5pt, &
     & prepare_solution, &
@@ -164,6 +165,8 @@ module m_pprts
     & explicit_ediff
 
   use m_pprts_postprocess, only: nca_wrapper
+
+  use m_pprts_sor, only: lookup_coeffs
 
   use m_buildings, only: t_pprts_buildings, buildingid2str
 
@@ -2756,7 +2759,9 @@ contains
             call DMGlobalToLocal(C%da, solution%edir_petsc, INSERT_VALUES, v0_vec, ierr); call CHKERR(ierr)
             call getVecPointer(C%da, v0_vec, v0_1d, v0_4d)
             call getVecPointer(C%da, solution%edir_petsc, vedir_1d, vedir_4d)
+            call ts_log_begin(solver%logs%solve_Mdir, ierr); call CHKERR(ierr)
             call explicit_edir(solver, prefix, edirTOA, vedir_4d, lb_4d, v0_4d, solution, ierr); call CHKERR(ierr)
+            call ts_log_end(solver%logs%solve_Mdir, ierr); call CHKERR(ierr)
             ! keep the flux through the east/north open boundary, it lives on a ghost face and is not part of edir.
             ! If the sun is in the east/north, this is the inflow boundary condition, otherwise it is the outflow of the edge cells,
             ! which a periodic halo exchange would replace with the opposite inflow
@@ -2792,7 +2797,9 @@ contains
             end if
             allocate (v0_arr(0:C%dof - 1, C%zs:C%ze, C%gxs:C%gxe, C%gys:C%gye)); v0_arr = zero
             v0_arr(:, :, C%xs:C%xe, C%ys:C%ye) = solution%edir
+            call ts_log_begin(solver%logs%solve_Mdir, ierr); call CHKERR(ierr)
             call explicit_edir(solver, prefix, edirTOA, solution%edir, lb_arr, v0_arr, solution, ierr); call CHKERR(ierr)
+            call ts_log_end(solver%logs%solve_Mdir, ierr); call CHKERR(ierr)
             ! keep the flux through the east/north open boundary, it lives on a ghost face and is not part of edir.
             ! If the sun is in the east/north, this is the inflow boundary condition, otherwise it is the outflow of the edge cells,
             ! which a periodic halo exchange would replace with the opposite inflow
@@ -2860,7 +2867,9 @@ contains
 #endif
       call get_petsc_opt(prefix, "-explicit", lexplicit_diff, lflg, ierr); call CHKERR(ierr)
       if (lexplicit_diff) then
+        call ts_log_begin(solver%logs%solve_Mdiff, ierr); call CHKERR(ierr)
         call explicit_ediff(solver, prefix, solver%b, solution%ediff, solution, ierr); call CHKERR(ierr)
+        call ts_log_end(solver%logs%solve_Mdiff, ierr); call CHKERR(ierr)
       else
         if (solver%lopen_bc) call CHKERR(1_mpiint, 'open boundaries for diffuse radiation need the explicit solver, '// &
           & 'use -'//trim(prefix)//'explicit')
@@ -3162,7 +3171,7 @@ contains
     real(ireals) :: vertices(24)
     real(ireals) :: norm
     real(ireals), pointer :: c(:, :)
-    logical :: lgeometric_coeffs, ltop_bottom_faces_planar, ltop_bottom_planes_parallel
+    logical :: ldone, lgeometric_coeffs, ltop_bottom_faces_planar, ltop_bottom_planes_parallel
     real(ireals), parameter :: eps = one + sqrt(sqrt(epsilon(eps)))
 
     associate ( &
@@ -3191,62 +3200,68 @@ contains
         & call CHKERR(int(C_dir%dof, mpiint), 'geometric coeffs currently only implemented for 3 direct streams')
       call setup_default_unit_cube_geometry(atm%dx, atm%dy, -one, vertices)
 
-      do k = C_dir%zs, C_dir%ze - 1
-        do j = C_dir%ys, C_dir%ye
-          do i = C_dir%xs, C_dir%xe
-            if (.not. atm%l1d(atmk(atm, k))) then
-              hs = atm%vert_heights(i0, atmk(atm, k):atmk(atm, k + 1), i:i + 1, j:j + 1)
-              call init_vertices( &
-                & hs, &
-                & atm%dz(atmk(atm, k), i, j), &
-                & ltop_bottom_faces_planar, &
-                & ltop_bottom_planes_parallel, &
-                & vertices &
-                & )
-
-              if (lgeometric_coeffs) then
-                vertices(3:24:3) = vertices(3:24:3) - minval(vertices(3:24:3))
-                call dir2dir3_geometric_coeffs( &
-                  & vertices, &
-                  & sun%sundir, &
-                  & atm%kabs(atmk(atm, k), i, j) + atm%ksca(atmk(atm, k), i, j), &
-                  & coeffs(:, k, i, j) &
-                  & )
-              else
-                call get_coeff( &
-                  & solver%OPP, &
-                  & atm%kabs(atmk(atm, k), i, j), &
-                  & atm%ksca(atmk(atm, k), i, j), &
-                  & atm%g(atmk(atm, k), i, j), &
+      ldone = .false. ! debug builds check each cell in the loop
+      if (.not. lgeometric_coeffs .and. .not. ldebug_optprop) then
+        call lookup_coeffs(solver, 'dir2dir', coeffs, ldone, ierr); call CHKERR(ierr)
+      end if
+      if (.not. ldone) then
+        do k = C_dir%zs, C_dir%ze - 1
+          do j = C_dir%ys, C_dir%ye
+            do i = C_dir%xs, C_dir%xe
+              if (.not. atm%l1d(atmk(atm, k))) then
+                hs = atm%vert_heights(i0, atmk(atm, k):atmk(atm, k + 1), i:i + 1, j:j + 1)
+                call init_vertices( &
+                  & hs, &
                   & atm%dz(atmk(atm, k), i, j), &
-                  & atm%dx, &
-                  & .true., &
-                  & v, &
-                  & [real(sun%symmetry_phi, irealLUT), real(sun%theta, irealLUT)], &
-                  & lswitch_east=sun%xinc .eq. 0, lswitch_north=sun%yinc .eq. 0, &
-                  & opt_vertices=vertices &
+                  & ltop_bottom_faces_planar, &
+                  & ltop_bottom_planes_parallel, &
+                  & vertices &
                   & )
-                coeffs(:, k, i, j) = real(v, ireals)
-              end if
 
-              if (ldebug_optprop) then
-                c(1:C_dir%dof, 1:C_dir%dof) => coeffs(:, k, i, j) ! dim(src,dst)
-                do src = 1, C_dir%dof
-                  norm = sum(c(src, :))
-                  if (norm .gt. one) then ! could renormalize
-                    if (norm .gt. eps) then ! fatally off
-                      print *, 'direct sum(dst==', src, ') gt one', norm
-                      print *, 'direct coeff', norm, '::', c(src, :)
-                      call CHKERR(1_mpiint, 'omg.. shouldnt be happening')
-                    end if ! fatally off
-                    c(src, :) = c(src, :) / norm
-                  end if ! could renormalize
-                end do
+                if (lgeometric_coeffs) then
+                  vertices(3:24:3) = vertices(3:24:3) - minval(vertices(3:24:3))
+                  call dir2dir3_geometric_coeffs( &
+                    & vertices, &
+                    & sun%sundir, &
+                    & atm%kabs(atmk(atm, k), i, j) + atm%ksca(atmk(atm, k), i, j), &
+                    & coeffs(:, k, i, j) &
+                    & )
+                else
+                  call get_coeff( &
+                    & solver%OPP, &
+                    & atm%kabs(atmk(atm, k), i, j), &
+                    & atm%ksca(atmk(atm, k), i, j), &
+                    & atm%g(atmk(atm, k), i, j), &
+                    & atm%dz(atmk(atm, k), i, j), &
+                    & atm%dx, &
+                    & .true., &
+                    & v, &
+                    & [real(sun%symmetry_phi, irealLUT), real(sun%theta, irealLUT)], &
+                    & lswitch_east=sun%xinc .eq. 0, lswitch_north=sun%yinc .eq. 0, &
+                    & opt_vertices=vertices &
+                    & )
+                  coeffs(:, k, i, j) = real(v, ireals)
+                end if
+
+                if (ldebug_optprop) then
+                  c(1:C_dir%dof, 1:C_dir%dof) => coeffs(:, k, i, j) ! dim(src,dst)
+                  do src = 1, C_dir%dof
+                    norm = sum(c(src, :))
+                    if (norm .gt. one) then ! could renormalize
+                      if (norm .gt. eps) then ! fatally off
+                        print *, 'direct sum(dst==', src, ') gt one', norm
+                        print *, 'direct coeff', norm, '::', c(src, :)
+                        call CHKERR(1_mpiint, 'omg.. shouldnt be happening')
+                      end if ! fatally off
+                      c(src, :) = c(src, :) / norm
+                    end if ! could renormalize
+                  end do
+                end if
               end if
-            end if
+            end do
           end do
         end do
-      end do
+      end if
       call ts_log_end(solver%logs%get_coeff_dir2dir, ierr); call CHKERR(ierr)
     end associate
 
@@ -3524,6 +3539,7 @@ contains
       & lconserve_lut_atm_abso,      &
       & lflg,                        &
       & lgeometric_coeffs,           &
+      & ldone,                       &
       & ltop_bottom_faces_planar,    &
       & ltop_bottom_planes_parallel
 
@@ -3566,118 +3582,124 @@ contains
       end if
       call setup_default_unit_cube_geometry(atm%dx, atm%dy, -one, vertices)
 
-      do k = C_dir%zs, C_dir%ze - 1
-        do j = C_dir%ys, C_dir%ye
-          do i = C_dir%xs, C_dir%xe
-            if (.not. atm%l1d(atmk(atm, k))) then
-              hs = atm%vert_heights(i0, atmk(atm, k):atmk(atm, k + 1), i:i + 1, j:j + 1)
-              call init_vertices( &
-                & hs, &
-                & atm%dz(atmk(atm, k), i, j), &
-                & ltop_bottom_faces_planar, &
-                & ltop_bottom_planes_parallel, &
-                & vertices &
-                & )
+      ldone = .false. ! debug builds check each cell in the loop
+      if (.not. lgeometric_coeffs .and. .not. ldebug_optprop) then
+        call lookup_coeffs(solver, 'dir2diff', coeffs, ldone, ierr); call CHKERR(ierr)
+      end if
+      if (.not. ldone) then
+        do k = C_dir%zs, C_dir%ze - 1
+          do j = C_dir%ys, C_dir%ye
+            do i = C_dir%xs, C_dir%xe
+              if (.not. atm%l1d(atmk(atm, k))) then
+                hs = atm%vert_heights(i0, atmk(atm, k):atmk(atm, k + 1), i:i + 1, j:j + 1)
+                call init_vertices( &
+                  & hs, &
+                  & atm%dz(atmk(atm, k), i, j), &
+                  & ltop_bottom_faces_planar, &
+                  & ltop_bottom_planes_parallel, &
+                  & vertices &
+                  & )
 
-              if (lbmc_online) then
-                call get_coeff( &
-                  & solver%OPP, &
-                  & atm%kabs(atmk(atm, k), i, j), &
-                  & atm%ksca(atmk(atm, k), i, j), &
-                  & atm%g(atmk(atm, k), i, j), &
-                  & atm%dz(atmk(atm, k), i, j), &
-                  & atm%dx, &
-                  & .false., &
-                  & v, &
-                  & [real(sun%symmetry_phi, irealLUT), real(sun%theta, irealLUT)], &
-                  & lswitch_east=sun%xinc .eq. 0, lswitch_north=sun%yinc .eq. 0, &
-                  & opt_vertices=vertices &
-                  & )
-              else
-                call get_coeff( &
-                  & solver%OPP, &
-                  & atm%kabs(atmk(atm, k), i, j), &
-                  & atm%ksca(atmk(atm, k), i, j), &
-                  & atm%g(atmk(atm, k), i, j), &
-                  & atm%dz(atmk(atm, k), i, j), &
-                  & atm%dx, &
-                  & .false., &
-                  & v, &
-                  & [real(sun%symmetry_phi, irealLUT), real(sun%theta, irealLUT)], &
-                  & lswitch_east=sun%xinc .eq. 0, lswitch_north=sun%yinc .eq. 0 &
-                  & )
+                if (lbmc_online) then
+                  call get_coeff( &
+                    & solver%OPP, &
+                    & atm%kabs(atmk(atm, k), i, j), &
+                    & atm%ksca(atmk(atm, k), i, j), &
+                    & atm%g(atmk(atm, k), i, j), &
+                    & atm%dz(atmk(atm, k), i, j), &
+                    & atm%dx, &
+                    & .false., &
+                    & v, &
+                    & [real(sun%symmetry_phi, irealLUT), real(sun%theta, irealLUT)], &
+                    & lswitch_east=sun%xinc .eq. 0, lswitch_north=sun%yinc .eq. 0, &
+                    & opt_vertices=vertices &
+                    & )
+                else
+                  call get_coeff( &
+                    & solver%OPP, &
+                    & atm%kabs(atmk(atm, k), i, j), &
+                    & atm%ksca(atmk(atm, k), i, j), &
+                    & atm%g(atmk(atm, k), i, j), &
+                    & atm%dz(atmk(atm, k), i, j), &
+                    & atm%dx, &
+                    & .false., &
+                    & v, &
+                    & [real(sun%symmetry_phi, irealLUT), real(sun%theta, irealLUT)], &
+                    & lswitch_east=sun%xinc .eq. 0, lswitch_north=sun%yinc .eq. 0 &
+                    & )
+                end if
+                S_LUT = real(v, ireals)
+                coeffs(:, k, i, j) = S_LUT
+
+                if (lgeometric_coeffs .and. lconserve_lut_atm_abso) then
+                  call get_coeff( &
+                    & solver%OPP, &
+                    & atm%kabs(atmk(atm, k), i, j), &
+                    & atm%ksca(atmk(atm, k), i, j), &
+                    & atm%g(atmk(atm, k), i, j), &
+                    & atm%dz(atmk(atm, k), i, j), &
+                    & atm%dx, &
+                    & .true., &
+                    & T_LUT, &
+                    & [real(sun%symmetry_phi, irealLUT), real(sun%theta, irealLUT)], &
+                    & lswitch_east=sun%xinc .eq. 0, lswitch_north=sun%yinc .eq. 0 &
+                    & )
+
+                  T_GOMTRC = solver%dir2dir(:, k, i, j)
+
+                  do src = 1, C_dir%dof
+                    S_LUT_norm = sum(S_LUT(src:C_dir%dof * C_diff%dof:C_dir%dof))
+                    T_LUT_norm = sum(T_LUT(src:C_dir%dof**2:C_dir%dof))
+                    T_GOMTRC_norm = sum(T_GOMTRC(src:C_dir%dof**2:C_dir%dof))
+
+                    if (S_LUT_norm .le. epsilon(S_LUT_norm)) then
+                      S_GOMTRC(src:C_dir%dof * C_diff%dof:C_dir%dof) = zero
+                    else
+                      S_GOMTRC(src:C_dir%dof * C_diff%dof:C_dir%dof) = S_LUT(src:C_dir%dof * C_diff%dof:C_dir%dof) / S_LUT_norm
+                    end if
+                    S_GOMTRC(src:C_dir%dof * C_diff%dof:C_dir%dof) = S_GOMTRC(src:C_dir%dof * C_diff%dof:C_dir%dof) * &
+                                                                     (one - (one - T_LUT_norm - S_LUT_norm) - T_GOMTRC_norm)
+                  end do
+
+                  coeffs(:, k, i, j) = S_GOMTRC
+                end if ! lgeometric_coeffs .and. lconserve_lut_atm_abso
+
+                if (ldebug_optprop) then
+                  c(1:C_dir%dof, 1:C_diff%dof) => coeffs(:, k, i, j) ! dim(src,dst)
+                  cdir2dir(1:C_dir%dof, 1:C_dir%dof) => solver%dir2dir(:, k, i, j)
+                  do src = 1, C_dir%dof
+                    norm_diff = sum(c(src, :))
+                    norm_dir = sum(cdir2dir(src, :))
+                    if (lcheck_coeff_sums) then
+                      normref = norm_dir + norm_diff
+                      if (normref .gt. eps) &
+                        call CHKERR(1_mpiint, 'Failed since for src'//toStr(src)//new_line('A')//&
+                          & ', norm(dir2dir(src)) + norm(dir2diff(src)) = '//new_line('A')//&
+                          & toStr(norm_dir)//' + '//toStr(norm_diff)//&
+                          & ' = '//toStr(normref)//' > '//toStr(eps)//new_line('')//&
+                          & 'S = '//toStr(c(src, :))//new_line('A')//&
+                          & 'T = '//toStr(cdir2dir(src, :))//new_line('A')//&
+                          & '; box indize: k = '//toStr(k)//', i = '//toStr(i)//', j = '//toStr(j)//new_line('A')//&
+                          & '; vertices: '//toStr(vertices)//new_line('A')//&
+                          & '; c_abso = '//toStr(atm%kabs(atmk(solver%atm, k), i, j))//new_line('A')//&
+                          & '; c_scat = '//toStr(atm%ksca(atmk(solver%atm, k), i, j))//&
+                          & '; g = '//toStr(atm%g(atmk(solver%atm, k), i, j)))
+                    end if
+                    if (norm_diff .gt. one) then ! could renormalize
+                      if (norm_diff .gt. eps) then ! fatally off
+                        print *, 'dir2diff sum(dst==', src, ') gt one', norm_diff
+                        print *, 'dir2diff coeff', norm_diff, '::', c(src, :)
+                        call CHKERR(1_mpiint, 'omg.. shouldnt be happening')
+                      end if ! fatally off
+                      c(src, :) = c(src, :) / norm_diff
+                    end if ! could renormalize
+                  end do
+                end if
               end if
-              S_LUT = real(v, ireals)
-              coeffs(:, k, i, j) = S_LUT
-
-              if (lgeometric_coeffs .and. lconserve_lut_atm_abso) then
-                call get_coeff( &
-                  & solver%OPP, &
-                  & atm%kabs(atmk(atm, k), i, j), &
-                  & atm%ksca(atmk(atm, k), i, j), &
-                  & atm%g(atmk(atm, k), i, j), &
-                  & atm%dz(atmk(atm, k), i, j), &
-                  & atm%dx, &
-                  & .true., &
-                  & T_LUT, &
-                  & [real(sun%symmetry_phi, irealLUT), real(sun%theta, irealLUT)], &
-                  & lswitch_east=sun%xinc .eq. 0, lswitch_north=sun%yinc .eq. 0 &
-                  & )
-
-                T_GOMTRC = solver%dir2dir(:, k, i, j)
-
-                do src = 1, C_dir%dof
-                  S_LUT_norm = sum(S_LUT(src:C_dir%dof * C_diff%dof:C_dir%dof))
-                  T_LUT_norm = sum(T_LUT(src:C_dir%dof**2:C_dir%dof))
-                  T_GOMTRC_norm = sum(T_GOMTRC(src:C_dir%dof**2:C_dir%dof))
-
-                  if (S_LUT_norm .le. epsilon(S_LUT_norm)) then
-                    S_GOMTRC(src:C_dir%dof * C_diff%dof:C_dir%dof) = zero
-                  else
-                    S_GOMTRC(src:C_dir%dof * C_diff%dof:C_dir%dof) = S_LUT(src:C_dir%dof * C_diff%dof:C_dir%dof) / S_LUT_norm
-                  end if
-                  S_GOMTRC(src:C_dir%dof * C_diff%dof:C_dir%dof) = S_GOMTRC(src:C_dir%dof * C_diff%dof:C_dir%dof) * &
-                                                                   (one - (one - T_LUT_norm - S_LUT_norm) - T_GOMTRC_norm)
-                end do
-
-                coeffs(:, k, i, j) = S_GOMTRC
-              end if ! lgeometric_coeffs .and. lconserve_lut_atm_abso
-
-              if (ldebug_optprop) then
-                c(1:C_dir%dof, 1:C_diff%dof) => coeffs(:, k, i, j) ! dim(src,dst)
-                cdir2dir(1:C_dir%dof, 1:C_dir%dof) => solver%dir2dir(:, k, i, j)
-                do src = 1, C_dir%dof
-                  norm_diff = sum(c(src, :))
-                  norm_dir = sum(cdir2dir(src, :))
-                  if (lcheck_coeff_sums) then
-                    normref = norm_dir + norm_diff
-                    if (normref .gt. eps) &
-                      call CHKERR(1_mpiint, 'Failed since for src'//toStr(src)//new_line('A')//&
-                        & ', norm(dir2dir(src)) + norm(dir2diff(src)) = '//new_line('A')//&
-                        & toStr(norm_dir)//' + '//toStr(norm_diff)//&
-                        & ' = '//toStr(normref)//' > '//toStr(eps)//new_line('')//&
-                        & 'S = '//toStr(c(src, :))//new_line('A')//&
-                        & 'T = '//toStr(cdir2dir(src, :))//new_line('A')//&
-                        & '; box indize: k = '//toStr(k)//', i = '//toStr(i)//', j = '//toStr(j)//new_line('A')//&
-                        & '; vertices: '//toStr(vertices)//new_line('A')//&
-                        & '; c_abso = '//toStr(atm%kabs(atmk(solver%atm, k), i, j))//new_line('A')//&
-                        & '; c_scat = '//toStr(atm%ksca(atmk(solver%atm, k), i, j))//&
-                        & '; g = '//toStr(atm%g(atmk(solver%atm, k), i, j)))
-                  end if
-                  if (norm_diff .gt. one) then ! could renormalize
-                    if (norm_diff .gt. eps) then ! fatally off
-                      print *, 'dir2diff sum(dst==', src, ') gt one', norm_diff
-                      print *, 'dir2diff coeff', norm_diff, '::', c(src, :)
-                      call CHKERR(1_mpiint, 'omg.. shouldnt be happening')
-                    end if ! fatally off
-                    c(src, :) = c(src, :) / norm_diff
-                  end if ! could renormalize
-                end do
-              end if
-            end if
+            end do
           end do
         end do
-      end do
+      end if
       call ts_log_end(solver%logs%get_coeff_dir2diff, ierr); call CHKERR(ierr)
     end associate
   end subroutine
@@ -3697,6 +3719,7 @@ contains
     real(ireals) :: hs(2, 2, 2)
 
     logical :: lgeometric_coeffs, ltop_bottom_faces_planar, ltop_bottom_planes_parallel
+    logical :: ldone
 
     associate ( &
         & atm => solver%atm, &
@@ -3719,36 +3742,39 @@ contains
 
       call setup_default_unit_cube_geometry(atm%dx, atm%dy, -one, vertices)
 
-      do k = C_diff%zs, C_diff%ze - 1
-        do j = C_diff%ys, C_diff%ye
-          do i = C_diff%xs, C_diff%xe
-            if (.not. atm%l1d(atmk(atm, k))) then
-              hs = atm%vert_heights(i0, atmk(atm, k):atmk(atm, k + 1), i:i + 1, j:j + 1)
-              call init_vertices( &
-                & hs, &
-                & atm%dz(atmk(atm, k), i, j), &
-                & ltop_bottom_faces_planar, &
-                & ltop_bottom_planes_parallel, &
-                & vertices &
-                & )
+      call lookup_coeffs(solver, 'diff2diff', coeffs, ldone, ierr); call CHKERR(ierr)
+      if (.not. ldone) then
+        do k = C_diff%zs, C_diff%ze - 1
+          do j = C_diff%ys, C_diff%ye
+            do i = C_diff%xs, C_diff%xe
+              if (.not. atm%l1d(atmk(atm, k))) then
+                hs = atm%vert_heights(i0, atmk(atm, k):atmk(atm, k + 1), i:i + 1, j:j + 1)
+                call init_vertices( &
+                  & hs, &
+                  & atm%dz(atmk(atm, k), i, j), &
+                  & ltop_bottom_faces_planar, &
+                  & ltop_bottom_planes_parallel, &
+                  & vertices &
+                  & )
 
-              call get_coeff( &
-                & solver%OPP, &
-                & atm%kabs(atmk(atm, k), i, j), &
-                & atm%ksca(atmk(atm, k), i, j), &
-                & atm%g(atmk(atm, k), i, j), &
-                & atm%dz(atmk(atm, k), i, j), &
-                & atm%dx, &
-                & .false., &
-                & v, &
-                & opt_vertices=vertices &
-                & )
-              coeffs(:, k, i, j) = real(v, ireals)
+                call get_coeff( &
+                  & solver%OPP, &
+                  & atm%kabs(atmk(atm, k), i, j), &
+                  & atm%ksca(atmk(atm, k), i, j), &
+                  & atm%g(atmk(atm, k), i, j), &
+                  & atm%dz(atmk(atm, k), i, j), &
+                  & atm%dx, &
+                  & .false., &
+                  & v, &
+                  & opt_vertices=vertices &
+                  & )
+                coeffs(:, k, i, j) = real(v, ireals)
 
-            end if
+              end if
+            end do
           end do
         end do
-      end do
+      end if
 
       call enhance_coeff_diffusion()
 
@@ -6013,12 +6039,12 @@ contains
         do src = 0, solver%difftop%dof - 1
           if (col(src)%i .eq. row(dst)%i) then ! for reflection, has to be the same k layers
 
-            if (src .ne. inv_dof(dst)) cycle ! in 1D has to be the inverse stream
+            if (src .ne. inv_dof(solver%difftop, dst)) cycle ! in 1D has to be the inverse stream
             v(i1 + dst * solver%difftop%dof + src) = atm%a12(atmk(atm, k), i, j) ! TODO: should be using a21/a22 for upward streams?
             !print *,i,j,k,'setting r ',toStr(src)//' (k='//toStr(col(MatStencil_i,src))//') ->', &
             !  toStr(dst)//' (k='//toStr(row(MatStencil_i,dst))//')'// &
             !  ':', i1 + dst*solver%difftop%dof + src, v(i1 + dst*solver%difftop%dof + src), &
-            !  'invdof',src,dst,inv_dof(dst)
+            !  'invdof',src,dst,inv_dof(solver%difftop, dst)
           else
 
             if (src .ne. dst) cycle ! in 1D has to be the same
@@ -6032,21 +6058,6 @@ contains
 
       call MatSetValuesStencil(A, solver%difftop%dof, row, solver%difftop%dof, col, -v, INSERT_VALUES, ierr); call CHKERR(ierr)
     end subroutine
-    pure function inv_dof(dof) ! returns the dof that is the same stream but the opposite direction
-      integer(iintegers), intent(in) :: dof
-      integer(iintegers) :: inv_dof, inc
-      if (solver%difftop%is_inward(1)) then ! starting with downward streams
-        inc = 1
-      else
-        inc = -1
-      end if
-      if (solver%difftop%is_inward(i1 + dof)) then ! downward stream
-        inv_dof = dof + inc
-      else
-        inv_dof = dof - inc
-      end if
-    end function
-
     !> @brief insert lower boundary condition, i.e. diffuse reflection of downward radiation
     subroutine set_albedo_coeff(solver, C, A)
       class(t_solver), intent(in) :: solver

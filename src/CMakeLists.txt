@@ -59,7 +59,9 @@ set( general_sources
   "mmap.F90"
   "pprts_base.F90"
   "pprts_explicit.F90"
+  "pprts_explicit_kernel_kinds.F90"
   "pprts_postprocess.F90"
+  "pprts_sor.F90"
   "ranlux.F90"
   "schwarzschild.F90"
   "search.F90"
@@ -118,6 +120,35 @@ add_library( pprts_base_objs OBJECT ${general_sources} ${optprop_sources} )
 if(BUILD_FORNADO)
   add_dependencies(pprts_base_objs ${FORNADO_LIBS})
 endif()
+
+# kernels of the explicit solver for the CPU
+set(_cpu_kernels ${CMAKE_CURRENT_SOURCE_DIR}/pprts_explicit_kernels.F90)
+target_sources(pprts_base_objs PRIVATE ${_cpu_kernels})
+if(ENABLE_OPENMP)
+  # ecckd calls search and helper_functions from its threads, they need the flags to have private local variables
+  set_property(SOURCE ${_cpu_kernels} search.F90 helper_functions.F90 APPEND PROPERTY COMPILE_OPTIONS ${OpenMP_Fortran_FLAGS})
+endif()
+
+# the same kernels for the GPU, either with a separate compiler or with the normal one to run them on the CPU
+set(_gpu_kernels ${CMAKE_CURRENT_SOURCE_DIR}/pprts_explicit_gpu_kernels.F90)
+set_property(SOURCE ${_gpu_kernels} APPEND PROPERTY OBJECT_DEPENDS ${_cpu_kernels})
+if(GPU_Fortran_COMPILER)
+  get_directory_property(_gpu_defs COMPILE_DEFINITIONS)
+  list(TRANSFORM _gpu_defs PREPEND "-D")
+  separate_arguments(_gpu_flags UNIX_COMMAND "${GPU_Fortran_FLAGS}")
+  set(_kinds ${CMAKE_CURRENT_SOURCE_DIR}/pprts_explicit_kernel_kinds.F90)
+  file(MAKE_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpu)
+  add_custom_command(OUTPUT ${TENSTR_GPU_LIB}
+    COMMAND ${GPU_Fortran_COMPILER} ${_gpu_flags} ${_gpu_defs} -shared -fPIC ${_kinds} ${_gpu_kernels} -o ${TENSTR_GPU_LIB}
+    DEPENDS ${_kinds} ${_gpu_kernels} ${_cpu_kernels}
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/gpu # keeps its .mod files away from the other compiler
+    VERBATIM)
+  add_custom_target(tenstream_gpu DEPENDS ${TENSTR_GPU_LIB})
+  add_dependencies(pprts_base_objs tenstream_gpu)
+else()
+  target_sources(pprts_base_objs PRIVATE ${_gpu_kernels})
+endif()
+
 add_library( pprts_base $<TARGET_OBJECTS:pprts_base_objs> )
 target_link_libraries( pprts_base ${FORNADO_LIBS} ${EXTLIB})
 
