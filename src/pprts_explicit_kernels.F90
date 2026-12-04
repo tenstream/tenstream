@@ -444,6 +444,65 @@ subroutine tenstr_gpu_get_field(nx, ny, nz, ndof, x)
 !$omp target exit data map(from: x)
 end subroutine
 
+!> page-locks (mode 1) or releases (mode 0) the host memory of x, which makes copies to and from the device faster.
+!> It is expensive, i.e. for arrays that are copied many times, call it after the device is in use. ierr: 0 on success, -1 without CUDA driver, otherwise the CUresult of the driver.
+!> The driver is looked up at runtime, so that the library does not depend on it and other compilers can compile this file.
+subroutine tenstr_gpu_pin(mode, n, x, ierr)
+  use iso_c_binding
+  use m_tenstr_kernel_kinds
+  implicit none
+  integer(iintegers), intent(in) :: mode, n
+  real(ireals), target, intent(in) :: x(n)
+  integer(iintegers), intent(out) :: ierr
+
+  interface
+    function dlopen(name, flags) bind(c, name='dlopen')
+      import :: c_ptr, c_char, c_int
+      character(kind=c_char), intent(in) :: name(*)
+      integer(c_int), value :: flags
+      type(c_ptr) :: dlopen
+    end function
+    function dlsym(handle, name) bind(c, name='dlsym')
+      import :: c_ptr, c_funptr, c_char
+      type(c_ptr), value :: handle
+      character(kind=c_char), intent(in) :: name(*)
+      type(c_funptr) :: dlsym
+    end function
+    function cu_register(p, nbytes, flags) bind(c)
+      import :: c_ptr, c_size_t, c_int
+      type(c_ptr), value :: p
+      integer(c_size_t), value :: nbytes
+      integer(c_int), value :: flags
+      integer(c_int) :: cu_register
+    end function
+    function cu_unregister(p) bind(c)
+      import :: c_ptr, c_int
+      type(c_ptr), value :: p
+      integer(c_int) :: cu_unregister
+    end function
+  end interface
+  integer(c_int), parameter :: rtld_now = 2
+  procedure(cu_register), pointer :: register
+  procedure(cu_unregister), pointer :: unregister
+  type(c_ptr) :: lib
+  type(c_funptr) :: f
+
+  ierr = -1
+  lib = dlopen('libcuda.so.1'//c_null_char, rtld_now)
+  if (.not. c_associated(lib)) return
+  if (mode .eq. 1) then
+    f = dlsym(lib, 'cuMemHostRegister_v2'//c_null_char)
+    if (.not. c_associated(f)) return
+    call c_f_procpointer(f, register)
+    ierr = register(c_loc(x), int(n, c_size_t) * storage_size(x) / 8, 0_c_int)
+  else
+    f = dlsym(lib, 'cuMemHostUnregister'//c_null_char)
+    if (.not. c_associated(f)) return
+    call c_f_procpointer(f, unregister)
+    ierr = unregister(c_loc(x))
+  end if
+end subroutine
+
 !> copy a lookup table to the device
 subroutine tenstr_gpu_lut_map(ndim, nmax, n, axes, offsets, nv, ntab, lut)
   use m_tenstr_kernel_kinds

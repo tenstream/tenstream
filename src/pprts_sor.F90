@@ -94,6 +94,7 @@ module m_pprts_sor
     & tenstr_gpu_map_columns, &
     & tenstr_gpu_map_field, &
     & tenstr_gpu_map_streams, &
+    & tenstr_gpu_pin, &
     & tenstr_gpu_put_field, &
     & tenstr_gpu_unmap_columns, &
     & tenstr_gpu_unmap_field, &
@@ -132,6 +133,8 @@ contains
     integer(iintegers), intent(in) :: ncolors
     type(t_sor), intent(out) :: g
     integer(mpiint) :: ierr
+    integer(iintegers) :: ierr_pin
+    logical, save :: lwarned = .false.
 
     call ts_log_begin(solver%logs%sor_setup, ierr); call CHKERR(ierr)
     g%lgpu = lgpu
@@ -170,6 +173,13 @@ contains
     if (lgpu) then
       call ts_log_begin(solver%logs%gpu_put_coeffs, ierr); call CHKERR(ierr)
       call tenstr_gpu_map_streams(g%nz, g%ndof, g%ntop, g%soff, g%inv, g%nupdate)
+      if (.not. solver%lpinned_diff2diff) then ! once, they are copied in each solve, see destroy_pprts
+        call tenstr_gpu_pin(i1, size(solver%diff2diff, kind=iintegers), solver%diff2diff, ierr_pin)
+        solver%lpinned_diff2diff = ierr_pin .eq. 0
+        if (ierr_pin .gt. 0 .and. solver%myid .eq. 0 .and. .not. lwarned) & ! -1: no CUDA driver, i.e. no GPU
+          & print *, 'Warning: could not page-lock the coefficients for the GPU, CUresult '//toStr(ierr_pin)
+        lwarned = lwarned .or. ierr_pin .gt. 0
+      end if
       call map_columns(g, g%inner)
       call map_columns(g, g%ghost)
       call ts_log_end(solver%logs%gpu_put_coeffs, ierr); call CHKERR(ierr)

@@ -284,6 +284,7 @@ module m_pprts_base
 
     type(t_dof) :: difftop, diffside, dirtop, dirside
     real(ireals), allocatable, dimension(:, :, :, :) :: dir2dir, dir2diff, diff2diff
+    logical :: lpinned_diff2diff = .false. ! page-locked for the GPU, see sor_init in m_pprts_sor
     ! open boundaries: direct transport coeffs of the ghost cells outside of the sunward domain edges,
     ! regular (undistorted) boxes that continue the edge columns, (1:dof**2, zs:ze-1, ys:ye) and (1:dof**2, zs:ze-1, xs:xe)
     real(ireals), allocatable, dimension(:, :, :) :: dir2dir_ghost_x, dir2dir_ghost_y
@@ -947,8 +948,9 @@ contains
 #ifdef HAVE_PETSC
     PetscBool :: lpetsc_is_initialized
 #endif
-    integer(iintegers) :: uid
+    integer(iintegers) :: uid, ierr_pin
     integer(mpiint) :: ierr, comm_save
+    external :: tenstr_gpu_pin
 
     comm_save = solver%comm
     if (solver%linitialized) then
@@ -1007,6 +1009,10 @@ contains
       if (allocated(solver%dir2dir_ghost_corner)) deallocate (solver%dir2dir_ghost_corner)
       call deallocate_diff2diff_ghost(solver)
       call deallocate_allocatable(solver%dir2diff)
+      if (solver%lpinned_diff2diff) then
+        call tenstr_gpu_pin(0_iintegers, size(solver%diff2diff, kind=iintegers), solver%diff2diff, ierr_pin)
+        solver%lpinned_diff2diff = .false.
+      end if
       call deallocate_allocatable(solver%diff2diff)
 
       call destroy_coord(solver%C_dir)
