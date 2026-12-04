@@ -866,8 +866,8 @@ contains
       if (trim(ksp_type) .ne. 'bcgs') solution%Niter_diff = min(iter, maxiter)
 
       call ts_log_begin(solver%logs%gpu_get_fields, ierr); call CHKERR(ierr)
-      call sor_get_field(sor, x, v0)
-      call sor_get_field(sor, b)
+      call sor_get_field(sor, x, .true.)
+      call sor_get_field(sor, b, .false.)
       if (trim(ksp_type) .ne. 'bcgs') call sor_free_field(sor, xold)
       call ts_log_end(solver%logs%gpu_get_fields, ierr); call CHKERR(ierr)
       call sor_destroy(sor)

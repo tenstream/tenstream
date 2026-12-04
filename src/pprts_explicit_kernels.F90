@@ -22,13 +22,20 @@
 !> All loops are the same, the differences are defined here:
 !>  - the names of the routines
 !>  - the OpenMP directive; without OpenMP, the CPU version is serial
-!>  - the layout of the arrays: streams first on the CPU, horizontal dimensions first on the GPU, the other one is slow.
-!>    X(d, k, i, j) is stream d of x, COEFF(s, d, k, n) the coefficient from stream s to d in column n
+!> The arrays have the same layout on the host and on the device, streams first: x(d, k, i, j) is stream d of x at the
+!> top face of layer k, coeffs(s, d, k, n) the coefficient from stream s to d in column n. A column is contiguous, which is
+!> what the sweep reads, and the host arrays can be copied to the device as they are.
 !> It only uses the module m_tenstr_kernel_kinds and only has external procedures with explicit shape arrays, so that it can be
 !> compiled with a different compiler than the rest of TenStream, see GPU_Fortran_COMPILER in CMakeLists.txt.
 !> Arrays stay on the device between the tenstr_gpu_ routines that map and unmap them, kernels just use them there.
 !> COLLAPSE_NEST(n) parallelizes a nest of n loops: all of them on the GPU, only the outer two on the CPU,
 !> where the compiler can then still vectorize the inner ones (4-5 times faster for the norm with gfortran)
+!> The sweep updates each column with a thread on the CPU and with a team of threads on the GPU, which share the
+!> streams of each layer (TEAM_DO, empty on the CPU): a thread per column is too few threads for a GPU.
+!> The loop construct maps teams and threads directly to CUDA blocks and threads, a parallel region per column with
+!> worksharing loops instead was not faster than a thread per column (nvfortran 25.11)
+#define FIELD_SHAPE 0:ndof - 1, 0:nz, 0:nx + 1, 0:ny + 1
+#define COEFF_SHAPE 0:ndof - 1, 0:ndof - 1, 0:nz - 1, ncol
 #ifdef TENSTR_GPU
 #define SWEEP tenstr_gpu_sweep
 #define COPY_FIELD tenstr_gpu_copy_field
@@ -43,11 +50,13 @@
 #define COLLAPSE_NEST(n) collapse(n)
 #define FROM_DEVICE(v) map(from: v)
 #define TO_DEVICE(v) map(to: v)
-#define X(d,k,i,j) x(i,j,k,d)
-#define B(d,k,i,j) b(i,j,k,d)
-#define FIELD_SHAPE 0:nx + 1, 0:ny + 1, 0:nz, 0:ndof - 1
-#define COEFF(s,d,k,n) coeffs(n,k,s,d)
-#define COEFF_SHAPE ncol, 0:nz - 1, 0:ndof - 1, 0:ndof - 1
+#define COLUMNS target teams loop thread_limit(32) private(xin, i, j, ib, jb, l, k, nd, w)
+#ifdef __NVCOMPILER
+#define TEAM_DO !$omp loop bind(parallel) private(s, sigma, ii, jj, kk)
+#else
+! other compilers run it on the CPU, gfortran does not allow bind(parallel) here
+#define TEAM_DO !$omp loop private(s, sigma, ii, jj, kk)
+#endif
 #else
 #define SWEEP tenstr_cpu_sweep
 #define COPY_FIELD tenstr_cpu_copy_field
@@ -62,11 +71,8 @@
 #define COLLAPSE_NEST(n) collapse(2)
 #define FROM_DEVICE(v)
 #define TO_DEVICE(v)
-#define X(d,k,i,j) x(d,k,i,j)
-#define B(d,k,i,j) b(d,k,i,j)
-#define FIELD_SHAPE 0:ndof - 1, 0:nz, 0:nx + 1, 0:ny + 1
-#define COEFF(s,d,k,n) coeffs(s,d,k,ic(n))
-#define COEFF_SHAPE 0:ndof - 1, 0:ndof - 1, 0:nz - 1, ncol
+#define COLUMNS parallel do private(xin, i, j, ib, jb, l, k, s, d, nd, w, sigma, ii, jj, kk)
+#define TEAM_DO
 #endif
 
 !> update the columns n1:n2, no two of them are neighbors, i.e. the order does not matter
@@ -89,7 +95,7 @@ subroutine SWEEP(nx, ny, nz, ndof, ntop, nside, ncol, n1, n2, idown, omega, &
   integer(iintegers) :: n, l, k, s, d, i, j, ib, jb, ii, jj, kk, nd
   real(ireals) :: xin(0:max_dof - 1), sigma, w
 
-!$omp PARALLEL_DO private(xin, sigma, w, l, k, s, d, i, j, ib, jb, ii, jj, kk, nd)
+!$omp COLUMNS
   do n = n1, n2
     i = ci(n)
     j = cj(n)
@@ -98,7 +104,7 @@ subroutine SWEEP(nx, ny, nz, ndof, ntop, nside, ncol, n1, n2, idown, omega, &
 
     if (ib .ne. i .or. jb .ne. j) then
       do s = 0, ntop - 1
-        if (soff(s) .eq. 0) X(s, 0, i, j) = X(s, 0, ib, jb)
+        if (soff(s) .eq. 0) x(s, 0, i, j) = x(s, 0, ib, jb)
       end do
     end if
 
@@ -106,8 +112,9 @@ subroutine SWEEP(nx, ny, nz, ndof, ntop, nside, ncol, n1, n2, idown, omega, &
       k = merge(l, nz - l, idown .eq. 1)
 
       if (k .eq. nz) then
+        TEAM_DO
         do d = 0, ntop - 1
-          if (soff(d) .eq. 1) X(d, nz, i, j) = B(d, nz, ib, jb) + X(inv(d), nz, i, j) * albedo(n)
+          if (soff(d) .eq. 1) x(d, nz, i, j) = b(d, nz, ib, jb) + x(inv(d), nz, i, j) * albedo(n)
         end do
         cycle
       end if
@@ -116,28 +123,28 @@ subroutine SWEEP(nx, ny, nz, ndof, ntop, nside, ncol, n1, n2, idown, omega, &
       w = merge(omega, 1._ireals, nd .eq. ndof) ! no relaxation in 1D layers
 
       ! incoming streams, or b for those that were eliminated
-      do s = 0, ntop - 1
-        xin(s) = X(s, k + soff(s), i, j)
-      end do
-      do s = ntop, min(nd, ntop + nside) - 1
-        if (di(n) .eq. 1 - 2 * soff(s)) then
-          xin(s) = B(s, k, ib + 1 - soff(s), jb)
+      TEAM_DO
+      do s = 0, nd - 1
+        if (s .lt. ntop) then
+          xin(s) = x(s, k + soff(s), i, j)
+        else if (s .lt. ntop + nside) then
+          if (di(n) .eq. 1 - 2 * soff(s)) then
+            xin(s) = b(s, k, ib + 1 - soff(s), jb)
+          else
+            xin(s) = x(s, k, i + soff(s), j)
+          end if
+        else if (dj(n) .eq. 1 - 2 * soff(s)) then
+          xin(s) = b(s, k, ib, jb + 1 - soff(s))
         else
-          xin(s) = X(s, k, i + soff(s), j)
-        end if
-      end do
-      do s = ntop + nside, nd - 1
-        if (dj(n) .eq. 1 - 2 * soff(s)) then
-          xin(s) = B(s, k, ib, jb + 1 - soff(s))
-        else
-          xin(s) = X(s, k, i, j + soff(s))
+          xin(s) = x(s, k, i, j + soff(s))
         end if
       end do
 
+      TEAM_DO
       do d = 0, nd - 1
         sigma = 0._ireals
         do s = 0, nd - 1
-          sigma = sigma + xin(s) * COEFF(s, d, k, n)
+          sigma = sigma + xin(s) * coeffs(s, d, k, ic(n))
         end do
         ii = 0; jj = 0; kk = 0 ! offset of the face where the stream leaves the cell
         if (d .lt. ntop) then
@@ -148,8 +155,8 @@ subroutine SWEEP(nx, ny, nz, ndof, ntop, nside, ncol, n1, n2, idown, omega, &
           jj = 1 - soff(d)
         end if
         if (i + ii .le. nx + 1 .and. j + jj .le. ny + 1) then ! x does not have the outer faces of the ghost columns
-          X(d, k + kk, i + ii, j + jj) = (1._ireals - w) * X(d, k + kk, i + ii, j + jj) &
-            & + w * (B(d, k + kk, ib + ii, jb + jj) + sigma)
+          x(d, k + kk, i + ii, j + jj) = (1._ireals - w) * x(d, k + kk, i + ii, j + jj) &
+            & + w * (b(d, k + kk, ib + ii, jb + jj) + sigma)
         end if
       end do
     end do
@@ -170,7 +177,7 @@ subroutine PACK_FACE(axis, iface, ncross, m, streams, nx, ny, nz, ndof, x, buf)
       do l = 1, m
         i = merge(iface, c, axis .eq. 1)
         j = merge(c, iface, axis .eq. 1)
-        buf(l, k, c) = X(streams(l), k, i, j)
+        buf(l, k, c) = x(streams(l), k, i, j)
       end do
     end do
   end do
@@ -190,7 +197,7 @@ subroutine UNPACK_FACE(axis, iface, ncross, m, streams, nx, ny, nz, ndof, buf, x
       do l = 1, m
         i = merge(iface, c, axis .eq. 1)
         j = merge(c, iface, axis .eq. 1)
-        X(streams(l), k, i, j) = buf(l, k, c)
+        x(streams(l), k, i, j) = buf(l, k, c)
       end do
     end do
   end do
@@ -208,9 +215,9 @@ subroutine MOVE_FACE(axis, isrc, idst, ncross, m, streams, nx, ny, nz, ndof, x)
     do k = 0, nz
       do l = 1, m
         if (axis .eq. 1) then
-          X(streams(l), k, idst, c) = X(streams(l), k, isrc, c)
+          x(streams(l), k, idst, c) = x(streams(l), k, isrc, c)
         else
-          X(streams(l), k, c, idst) = X(streams(l), k, c, isrc)
+          x(streams(l), k, c, idst) = x(streams(l), k, c, isrc)
         end if
       end do
     end do
@@ -385,23 +392,24 @@ subroutine tenstr_gpu_unmap_streams(nz, ndof, ntop, soff, inv, nupdate)
 !$omp target exit data map(delete: soff, inv, nupdate)
 end subroutine
 
-!> the coefficients are only allocated, see tenstr_gpu_put_coeffs
-subroutine tenstr_gpu_map_columns(nz, ndof, ncol, ci, cj, di, dj, albedo, coeffs)
+!> copies the columns and their coefficients to the device, as they are on the host
+subroutine tenstr_gpu_map_columns(nz, ndof, ncol, ci, cj, di, dj, ic, albedo, coeffs)
   use m_tenstr_kernel_kinds
   implicit none
-  integer(iintegers), intent(in) :: nz, ndof, ncol, ci(ncol), cj(ncol), di(ncol), dj(ncol)
+  integer(iintegers), intent(in) :: nz, ndof, ncol, ci(ncol), cj(ncol), di(ncol), dj(ncol), ic(ncol)
   real(ireals), intent(in) :: albedo(ncol), coeffs(COEFF_SHAPE)
-!$omp target enter data map(to: ci, cj, di, dj, albedo) map(alloc: coeffs)
+!$omp target enter data map(to: ci, cj, di, dj, ic, albedo, coeffs)
 end subroutine
 
-subroutine tenstr_gpu_unmap_columns(nz, ndof, ncol, ci, cj, di, dj, albedo, coeffs)
+subroutine tenstr_gpu_unmap_columns(nz, ndof, ncol, ci, cj, di, dj, ic, albedo, coeffs)
   use m_tenstr_kernel_kinds
   implicit none
-  integer(iintegers), intent(in) :: nz, ndof, ncol, ci(ncol), cj(ncol), di(ncol), dj(ncol)
+  integer(iintegers), intent(in) :: nz, ndof, ncol, ci(ncol), cj(ncol), di(ncol), dj(ncol), ic(ncol)
   real(ireals), intent(in) :: albedo(ncol), coeffs(COEFF_SHAPE)
-!$omp target exit data map(delete: ci, cj, di, dj, albedo, coeffs)
+!$omp target exit data map(delete: ci, cj, di, dj, ic, albedo, coeffs)
 end subroutine
 
+!> allocates a field on the device, without copying it
 subroutine tenstr_gpu_map_field(nx, ny, nz, ndof, x)
   use m_tenstr_kernel_kinds
   implicit none
@@ -418,63 +426,22 @@ subroutine tenstr_gpu_unmap_field(nx, ny, nz, ndof, x)
 !$omp target exit data map(delete: x)
 end subroutine
 
-!> copy a field from the host (CPU layout) to the device
-subroutine tenstr_gpu_put_field(nx, ny, nz, ndof, v, x)
-  use m_tenstr_kernel_kinds
-  implicit none
-  integer(iintegers), intent(in) :: nx, ny, nz, ndof
-  real(ireals), intent(in) :: v(0:ndof - 1, 0:nz, 0:nx + 1, 0:ny + 1)
-  real(ireals), intent(inout) :: x(FIELD_SHAPE)
-  integer(iintegers) :: k, i, j, d
-!$omp PARALLEL_DO collapse(4) TO_DEVICE(v)
-  do d = 0, ndof - 1
-    do k = 0, nz
-      do j = 0, ny + 1
-        do i = 0, nx + 1
-          X(d, k, i, j) = v(d, k, i, j)
-        end do
-      end do
-    end do
-  end do
-end subroutine
-
-subroutine tenstr_gpu_get_field(nx, ny, nz, ndof, x, v)
+!> copies a field to the device, see tenstr_gpu_get_field
+subroutine tenstr_gpu_put_field(nx, ny, nz, ndof, x)
   use m_tenstr_kernel_kinds
   implicit none
   integer(iintegers), intent(in) :: nx, ny, nz, ndof
   real(ireals), intent(in) :: x(FIELD_SHAPE)
-  real(ireals), intent(inout) :: v(0:ndof - 1, 0:nz, 0:nx + 1, 0:ny + 1)
-  integer(iintegers) :: k, i, j, d
-!$omp PARALLEL_DO collapse(4) FROM_DEVICE(v)
-  do j = 0, ny + 1
-    do i = 0, nx + 1
-      do k = 0, nz
-        do d = 0, ndof - 1
-          v(d, k, i, j) = X(d, k, i, j)
-        end do
-      end do
-    end do
-  end do
+!$omp target enter data map(to: x)
 end subroutine
 
-!> copy the coefficients (CPU layout) of n columns to the columns idx on the device
-subroutine tenstr_gpu_put_coeffs(n, idx, c, ncol, nz, ndof, coeffs)
+!> copies a field back to the host and frees it on the device
+subroutine tenstr_gpu_get_field(nx, ny, nz, ndof, x)
   use m_tenstr_kernel_kinds
   implicit none
-  integer(iintegers), intent(in) :: n, ncol, nz, ndof, idx(n)
-  real(ireals), intent(in) :: c(0:ndof - 1, 0:ndof - 1, 0:nz - 1, n)
-  real(ireals), intent(inout) :: coeffs(COEFF_SHAPE)
-  integer(iintegers) :: s, d, k, l
-!$omp PARALLEL_DO collapse(4) TO_DEVICE(idx) TO_DEVICE(c)
-  do l = 1, n
-    do k = 0, nz - 1
-      do d = 0, ndof - 1
-        do s = 0, ndof - 1
-          COEFF(s, d, k, idx(l)) = c(s, d, k, l)
-        end do
-      end do
-    end do
-  end do
+  integer(iintegers), intent(in) :: nx, ny, nz, ndof
+  real(ireals), intent(inout) :: x(FIELD_SHAPE)
+!$omp target exit data map(from: x)
 end subroutine
 
 !> copy a lookup table to the device
@@ -580,7 +547,6 @@ subroutine tenstr_cpu_edir_sweep(nx, ny, nz, ndof, ntop, nside, ifirst, istep, j
   end do
 end subroutine
 
-!> reorder the coefficients of each cell, c(m) = c(perm(m))
 !> number of OpenMP threads that a parallel loop in these kernels uses, 1 without OpenMP
 subroutine tenstr_cpu_max_threads(n)
 !$ use omp_lib, only: omp_get_max_threads
@@ -591,6 +557,7 @@ subroutine tenstr_cpu_max_threads(n)
 !$ n = omp_get_max_threads()
 end subroutine
 
+!> reorder the coefficients of each cell, c(m) = c(perm(m))
 subroutine tenstr_cpu_permute(nv, ncell, perm, c)
   use m_tenstr_kernel_kinds
   implicit none
