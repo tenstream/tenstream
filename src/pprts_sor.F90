@@ -29,7 +29,7 @@
 !>  - Open boundaries with ghost cells (-pprts_open_bc_2d): the ghost columns are ordinary columns, the zero gradient
 !>    condition on their outer faces is eliminated from their coefficients, see eliminate_outer_faces
 !> Halos are exchanged after the sweeps, MPI is never called from within a parallel region (MPI_THREAD_FUNNELED).
-!> On the CPU, fields and coefficients are pointers to the arrays of the solver, on the GPU they are copies.
+!> Fields and coefficients are the arrays of the solver, on the GPU with a copy of the same layout on the device.
 module m_pprts_sor
 
   use mpi
@@ -94,7 +94,6 @@ module m_pprts_sor
     & tenstr_gpu_map_columns, &
     & tenstr_gpu_map_field, &
     & tenstr_gpu_map_streams, &
-    & tenstr_gpu_put_coeffs, &
     & tenstr_gpu_put_field, &
     & tenstr_gpu_unmap_columns, &
     & tenstr_gpu_unmap_field, &
@@ -106,10 +105,9 @@ module m_pprts_sor
     integer(iintegers), allocatable :: group_start(:) ! columns of group n: group_start(n):group_start(n+1)-1
     integer(iintegers), allocatable :: ci(:), cj(:)   ! location of each column
     integer(iintegers), allocatable :: di(:), dj(:)   ! from a ghost column to its edge column, otherwise 0
-    integer(iintegers), allocatable :: ic(:)          ! index of the column in host_coeffs
+    integer(iintegers), allocatable :: ic(:)          ! index of the column in coeffs
     real(ireals), allocatable :: albedo(:)
-    real(ireals), pointer, contiguous :: host_coeffs(:, :, :, :) => null() ! CPU layout, the last dim may be split in two
-    real(ireals), pointer, contiguous :: coeffs(:, :, :, :) => null()      ! on the GPU, otherwise the same as host_coeffs
+    real(ireals), pointer, contiguous :: coeffs(:, :, :, :) => null() ! the kernels see dim(src, dst, k, ic)
   end type
 
   !> Cells of the local domain are 1:nx, 1:ny, 0:nz-1, halo and ghost cells are at 0 and n+1
@@ -161,21 +159,19 @@ contains
     call setup_streams(solver, g)
     call set_1d_coeffs(solver, g)
     call setup_columns(solver, g, .false., g%inner)
-    g%inner%host_coeffs => solver%diff2diff
+    g%inner%coeffs => solver%diff2diff
     if (solver%lopen_bc .and. solver%lopen_bc_2d) then
       call setup_columns(solver, g, .true., g%ghost)
       call setup_ghost_coeffs(solver, g)
-      g%ghost%host_coeffs => g%ghost_coeffs
+      g%ghost%coeffs => g%ghost_coeffs
     end if
     call ts_log_end(solver%logs%sor_setup, ierr); call CHKERR(ierr)
 
-    g%inner%coeffs => g%inner%host_coeffs
-    g%ghost%coeffs => g%ghost%host_coeffs
     if (lgpu) then
       call ts_log_begin(solver%logs%gpu_put_coeffs, ierr); call CHKERR(ierr)
       call tenstr_gpu_map_streams(g%nz, g%ndof, g%ntop, g%soff, g%inv, g%nupdate)
-      call put_columns(g, g%inner)
-      call put_columns(g, g%ghost)
+      call map_columns(g, g%inner)
+      call map_columns(g, g%ghost)
       call ts_log_end(solver%logs%gpu_put_coeffs, ierr); call CHKERR(ierr)
     end if
   end subroutine
@@ -184,8 +180,8 @@ contains
     type(t_sor), intent(inout) :: g
 
     if (g%lgpu) then
-      call remove_columns(g, g%inner)
-      call remove_columns(g, g%ghost)
+      call unmap_columns(g, g%inner)
+      call unmap_columns(g, g%ghost)
       call tenstr_gpu_unmap_streams(g%nz, g%ndof, g%ntop, g%soff, g%inv, g%nupdate)
     end if
     if (associated(g%ghost_coeffs)) deallocate (g%ghost_coeffs)
@@ -359,52 +355,27 @@ contains
     end do
   end subroutine
 
-  subroutine put_columns(g, cols)
+  subroutine map_columns(g, cols)
     type(t_sor), intent(in) :: g
-    type(t_columns), intent(inout) :: cols
-    integer(iintegers) :: n, nmax
-    integer(iintegers), allocatable :: idx(:)
-
+    type(t_columns), intent(in) :: cols
     if (cols%ncol .eq. 0) return
-    allocate (cols%coeffs(cols%ncol, 0:g%nz - 1, 0:g%ndof - 1, 0:g%ndof - 1))
-    call tenstr_gpu_map_columns(g%nz, g%ndof, cols%ncol, cols%ci, cols%cj, cols%di, cols%dj, cols%albedo, cols%coeffs)
-
-    allocate (idx(cols%ncol)) ! column on the device for each column of host_coeffs
-    idx(cols%ic) = [(n, n=1, cols%ncol)]
-    do n = 1, cols%ncol, g%nx ! in parts, so that the device never holds a second copy
-      nmax = min(n + g%nx - 1, cols%ncol)
-      call put_coeffs(nmax - n + 1, idx(n:nmax), n, cols%host_coeffs)
-    end do
-
-  contains
-
-    subroutine put_coeffs(m, idx_part, first, c)
-      integer(iintegers), intent(in) :: m, idx_part(m), first
-      real(ireals), intent(in) :: c(0:g%ndof - 1, 0:g%ndof - 1, 0:g%nz - 1, cols%ncol)
-      call tenstr_gpu_put_coeffs(m, idx_part, c(:, :, :, first:first + m - 1), cols%ncol, g%nz, g%ndof, cols%coeffs)
-    end subroutine
+    call tenstr_gpu_map_columns(g%nz, g%ndof, cols%ncol, cols%ci, cols%cj, cols%di, cols%dj, cols%ic, cols%albedo, cols%coeffs)
   end subroutine
 
-  subroutine remove_columns(g, cols)
+  subroutine unmap_columns(g, cols)
     type(t_sor), intent(in) :: g
-    type(t_columns), intent(inout) :: cols
-
+    type(t_columns), intent(in) :: cols
     if (cols%ncol .eq. 0) return
-    call tenstr_gpu_unmap_columns(g%nz, g%ndof, cols%ncol, cols%ci, cols%cj, cols%di, cols%dj, cols%albedo, cols%coeffs)
-    deallocate (cols%coeffs)
+    call tenstr_gpu_unmap_columns(g%nz, g%ndof, cols%ncol, cols%ci, cols%cj, cols%di, cols%dj, cols%ic, cols%albedo, cols%coeffs)
   end subroutine
 
-  !> @brief allocate a field for the kernels, in the layout of the CPU or on the GPU
+  !> @brief allocate a field for the kernels, also on the device if lgpu
   subroutine sor_alloc_field(g, x)
     type(t_sor), intent(in) :: g
     real(ireals), pointer, contiguous, intent(out) :: x(:, :, :, :)
 
-    if (g%lgpu) then
-      allocate (x(0:g%nx + 1, 0:g%ny + 1, 0:g%nz, 0:g%ndof - 1))
-      call tenstr_gpu_map_field(g%nx, g%ny, g%nz, g%ndof, x)
-    else
-      allocate (x(0:g%ndof - 1, 0:g%nz, 0:g%nx + 1, 0:g%ny + 1))
-    end if
+    allocate (x(0:g%ndof - 1, 0:g%nz, 0:g%nx + 1, 0:g%ny + 1))
+    if (g%lgpu) call tenstr_gpu_map_field(g%nx, g%ny, g%nz, g%ndof, x)
   end subroutine
 
   subroutine sor_free_field(g, x)
@@ -415,32 +386,30 @@ contains
     deallocate (x)
   end subroutine
 
-  !> @brief make a ghosted field v of the host available for the kernels: x points to v, or to a copy on the GPU
+  !> @brief make a ghosted field v of the host available for the kernels: x points to v, and v is copied to the device if lgpu
   subroutine sor_put_field(g, v, x)
     type(t_sor), intent(in) :: g
     real(ireals), target, contiguous, intent(inout) :: v(:, :, :, :)
     real(ireals), pointer, contiguous, intent(out) :: x(:, :, :, :)
 
-    if (g%lgpu) then
-      call sor_alloc_field(g, x)
-      call tenstr_gpu_put_field(g%nx, g%ny, g%nz, g%ndof, v, x)
-    else
-      x => v
-    end if
+    x => v
+    if (g%lgpu) call tenstr_gpu_put_field(g%nx, g%ny, g%nz, g%ndof, x)
   end subroutine
 
-  !> @brief the end of sor_put_field, copies x back to v if v is present
-  subroutine sor_get_field(g, x, v)
+  !> @brief the end of sor_put_field, copies the field back from the device if lcopy_back
+  subroutine sor_get_field(g, x, lcopy_back)
     type(t_sor), intent(in) :: g
     real(ireals), pointer, contiguous, intent(inout) :: x(:, :, :, :)
-    real(ireals), contiguous, optional, intent(inout) :: v(:, :, :, :)
+    logical, intent(in) :: lcopy_back
 
     if (g%lgpu) then
-      if (present(v)) call tenstr_gpu_get_field(g%nx, g%ny, g%nz, g%ndof, x, v)
-      call sor_free_field(g, x)
-    else
-      nullify (x)
+      if (lcopy_back) then
+        call tenstr_gpu_get_field(g%nx, g%ny, g%nz, g%ndof, x)
+      else
+        call tenstr_gpu_unmap_field(g%nx, g%ny, g%nz, g%ndof, x)
+      end if
     end if
+    nullify (x)
   end subroutine
 
   subroutine sor_copy(g, src, dst)
@@ -475,10 +444,6 @@ contains
       hi = [g%ndof, g%nz + 1, g%nx + merge(2_iintegers, i1, solver%lopen_bc_x .and. C%xe + 1 .eq. C%glob_xm), &
         & g%ny + merge(2_iintegers, i1, solver%lopen_bc_y .and. C%ye + 1 .eq. C%glob_ym)]
     end associate
-    if (g%lgpu) then ! x, y, z, stream
-      lo = lo([3, 4, 2, 1])
-      hi = hi([3, 4, 2, 1])
-    end if
     call g%dot(shape(x, kind=iintegers), lo, hi, x, y, r)
   end function
 
@@ -487,9 +452,8 @@ contains
     type(t_sor), intent(in) :: g
     real(ireals), contiguous, intent(in) :: x(:, :, :, :), xold(:, :, :, :)
     real(ireals) :: r
-    integer(iintegers) :: halo(4)
-    halo = [0, 0, 1, 1] ! x and y are the last dimensions on the CPU and the first ones on the GPU
-    if (g%lgpu) halo = [1, 1, 0, 0]
+    integer(iintegers) :: halo(4) ! not a parameter: the GPU kernel copies its arguments back, which fails for read-only memory
+    halo = [0, 0, 1, 1] ! x and y
     call g%update_norm(shape(x, kind=iintegers), halo, x, xold, r)
   end function
 
