@@ -4,7 +4,7 @@ module m_pprts_base
   use petsc
 #endif
 
-  use iso_fortran_env, only: int16, int32, real32
+  use iso_fortran_env, only: int16, int32, int64, real32
 
   use m_data_parameters, only: &
     & ireals, irealLUT, iintegers, mpiint, &
@@ -1010,7 +1010,7 @@ contains
       call deallocate_diff2diff_ghost(solver)
       call deallocate_allocatable(solver%dir2diff)
       if (solver%lpinned_diff2diff) then
-        call tenstr_gpu_pin(0_iintegers, size(solver%diff2diff, kind=iintegers), solver%diff2diff, ierr_pin)
+        call tenstr_gpu_pin(0_iintegers, size(solver%diff2diff, kind=int64), solver%diff2diff, ierr_pin)
         solver%lpinned_diff2diff = .false.
       end if
       call deallocate_allocatable(solver%diff2diff)

@@ -33,6 +33,7 @@
 module m_pprts_sor
 
   use mpi
+  use iso_fortran_env, only: int64
 
   use m_data_parameters, only: &
     & i0, i1, &
@@ -174,7 +175,7 @@ contains
       call ts_log_begin(solver%logs%gpu_put_coeffs, ierr); call CHKERR(ierr)
       call tenstr_gpu_map_streams(g%nz, g%ndof, g%ntop, g%soff, g%inv, g%nupdate)
       if (.not. solver%lpinned_diff2diff) then ! once, they are copied in each solve, see destroy_pprts
-        call tenstr_gpu_pin(i1, size(solver%diff2diff, kind=iintegers), solver%diff2diff, ierr_pin)
+        call tenstr_gpu_pin(i1, size(solver%diff2diff, kind=int64), solver%diff2diff, ierr_pin)
         solver%lpinned_diff2diff = ierr_pin .eq. 0
         if (ierr_pin .gt. 0 .and. solver%myid .eq. 0 .and. .not. lwarned) & ! -1: no CUDA driver, i.e. no GPU
           & print *, 'Warning: could not page-lock the coefficients for the GPU, CUresult '//toStr(ierr_pin)
