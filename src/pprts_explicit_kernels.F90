@@ -449,9 +449,11 @@ end subroutine
 !> The driver is looked up at runtime, so that the library does not depend on it and other compilers can compile this file.
 subroutine tenstr_gpu_pin(mode, n, x, ierr)
   use iso_c_binding
+  use iso_fortran_env, only: int64
   use m_tenstr_kernel_kinds
   implicit none
-  integer(iintegers), intent(in) :: mode, n
+  integer(iintegers), intent(in) :: mode
+  integer(int64), intent(in) :: n ! number of elements, can be more than huge(iintegers)
   real(ireals), target, intent(in) :: x(n)
   integer(iintegers), intent(out) :: ierr
 
