@@ -454,7 +454,7 @@ subroutine tenstr_gpu_pin(mode, n, x, ierr)
   implicit none
   integer(iintegers), intent(in) :: mode
   integer(int64), intent(in) :: n ! number of elements, can be more than huge(iintegers)
-  real(ireals), target, intent(in) :: x(n)
+  real(ireals), intent(in) :: x(n) ! passed by reference to the driver: no target, callers need no explicit interface
   integer(iintegers), intent(out) :: ierr
 
   interface
@@ -471,15 +471,15 @@ subroutine tenstr_gpu_pin(mode, n, x, ierr)
       type(c_funptr) :: dlsym
     end function
     function cu_register(p, nbytes, flags) bind(c)
-      import :: c_ptr, c_size_t, c_int
-      type(c_ptr), value :: p
+      import :: c_size_t, c_int
+      type(*), intent(in) :: p(*)
       integer(c_size_t), value :: nbytes
       integer(c_int), value :: flags
       integer(c_int) :: cu_register
     end function
     function cu_unregister(p) bind(c)
-      import :: c_ptr, c_int
-      type(c_ptr), value :: p
+      import :: c_int
+      type(*), intent(in) :: p(*)
       integer(c_int) :: cu_unregister
     end function
   end interface
@@ -496,12 +496,12 @@ subroutine tenstr_gpu_pin(mode, n, x, ierr)
     f = dlsym(lib, 'cuMemHostRegister_v2'//c_null_char)
     if (.not. c_associated(f)) return
     call c_f_procpointer(f, register)
-    ierr = register(c_loc(x), int(n, c_size_t) * storage_size(x) / 8, 0_c_int)
+    ierr = register(x, int(n, c_size_t) * storage_size(x) / 8, 0_c_int)
   else
     f = dlsym(lib, 'cuMemHostUnregister'//c_null_char)
     if (.not. c_associated(f)) return
     call c_f_procpointer(f, unregister)
-    ierr = unregister(c_loc(x))
+    ierr = unregister(x)
   end if
 end subroutine
 
