@@ -85,7 +85,11 @@ contains
     real(ireals) :: qext_cld_l, w0_cld_l, g_cld_l
     real(ireals) :: qext_cld_i, w0_cld_i, g_cld_i
 
+#ifdef _OPENMP
+    logical, parameter :: lprofile = .false. ! called by several threads, but log events are not thread safe
+#else
     logical, parameter :: lprofile = ldebug
+#endif
 
     ierr = 0
 
