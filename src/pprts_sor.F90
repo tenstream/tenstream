@@ -615,6 +615,8 @@ contains
     if (.not. ldirect) then
       call get_petsc_opt('', "-pprts_gpu_coeffs", lgpu, lflg, ierr); call CHKERR(ierr)
       call get_petsc_opt(solver%prefix, "-pprts_gpu_coeffs", lgpu, lflg, ierr); call CHKERR(ierr)
+      ! a single column, e.g. of the initial guess, is not worth copying the table to the device
+      lgpu = lgpu .and. solver%C_diff%xm * solver%C_diff%ym .gt. 1
     end if
 
     select type (LUT => solver%OPP%dev)
