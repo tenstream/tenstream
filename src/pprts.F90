@@ -1808,7 +1808,7 @@ contains
 
     real(ireals) :: pprts_delta_scale_max_g
     integer(iintegers) :: k, i, j
-    logical :: lpprts_delta_scale, lpprts_delta_scale_f2, lzdun, lflg
+    logical :: lpprts_delta_scale, lpprts_delta_scale_f2, lzdun, lflg, lillegal
     real(ireals) :: pprts_set_absorption, pprts_set_scatter, pprts_set_asymmetry, pprts_set_albedo, pprts_set_planck
     real(ireals) :: pprts_scale_optprop
     real(irealLUT) :: c1d_dir2dir(1), c1d_dir2diff(2), c1d_diff2diff(4)
@@ -1942,11 +1942,14 @@ contains
       call get_petsc_opt(solver%prefix, "-pprts_delta_scale_max_g", pprts_delta_scale_max_g, lflg, ierr); call CHKERR(ierr)
 
       if (lpprts_delta_scale) then
-        if (lpprts_delta_scale_f2) then
-          call delta_scale(atm%kabs, atm%ksca, atm%g)
-        else
-          call delta_scale(atm%kabs, atm%ksca, atm%g, max_g=pprts_delta_scale_max_g)
-        end if
+!$omp parallel do
+        do j = lbound(atm%kabs, 3), ubound(atm%kabs, 3)
+          if (lpprts_delta_scale_f2) then
+            call delta_scale(atm%kabs(:, :, j), atm%ksca(:, :, j), atm%g(:, :, j))
+          else
+            call delta_scale(atm%kabs(:, :, j), atm%ksca(:, :, j), atm%g(:, :, j), max_g=pprts_delta_scale_max_g)
+          end if
+        end do
       else
         if (solver%myid .eq. 0 .and. lflg) print *, "Skipping Delta scaling of optprops"
         if (any(atm%g .ge. 0.85_ireals)) &
@@ -1958,7 +1961,14 @@ contains
       call print_optical_properties_summary(solver, opt_lview=ldebug)
       call dump_optical_properties(solver, ierr); call CHKERR(ierr)
 
-      if ((any([atm%kabs, atm%ksca, atm%g] .lt. zero)) .or. (any(isnan([atm%kabs, atm%ksca, atm%g])))) then
+      lillegal = .false.
+!$omp parallel do reduction(.or.:lillegal)
+      do j = lbound(atm%kabs, 3), ubound(atm%kabs, 3)
+        lillegal = lillegal .or. any(atm%kabs(:, :, j) .lt. zero .or. isnan(atm%kabs(:, :, j))) &
+          & .or. any(atm%ksca(:, :, j) .lt. zero .or. isnan(atm%ksca(:, :, j))) &
+          & .or. any(atm%g(:, :, j) .lt. zero .or. isnan(atm%g(:, :, j)))
+      end do
+      if (lillegal) then
         call CHKERR(1_mpiint, 'set_optical_properties :: found illegal value in delta_scaled optical properties!'//new_line('')// &
         & 'min(atm%kabs) '//toStr(minval(atm%kabs))//' isnan? '//toStr(any(isnan(atm%kabs)))//new_line('')// &
         & 'min(atm%ksca) '//toStr(minval(atm%ksca))//' isnan? '//toStr(any(isnan(atm%ksca)))//new_line('')// &
@@ -1994,7 +2004,7 @@ contains
       if (luse_eddington) then
         lzdun = .false.
         call get_petsc_opt(solver%prefix, "-pprts_eddington_zdun", lzdun, lflg, ierr); call CHKERR(ierr)
-        !DIR$ IVDEP
+!$omp parallel do private(i, k)
         do j = C_one_atm%ys, C_one_atm%ye
           do i = C_one_atm%xs, C_one_atm%xe
             do k = C_one_atm%zs, C_one_atm%ze
@@ -4012,17 +4022,13 @@ contains
         allocate (solver%dir_scalevec_W_to_Wm2(size(solver%dir_scalevec_Wm2_to_W, 1), &
           & size(solver%dir_scalevec_Wm2_to_W, 2), size(solver%dir_scalevec_Wm2_to_W, 3), &
           & size(solver%dir_scalevec_Wm2_to_W, 4)))
-        where (solver%dir_scalevec_Wm2_to_W .ne. zero)
-          solver%dir_scalevec_W_to_Wm2 = one / solver%dir_scalevec_Wm2_to_W
-        elsewhere
-          solver%dir_scalevec_W_to_Wm2 = zero
-        end where
+        call invert(solver%dir_scalevec_Wm2_to_W, solver%dir_scalevec_W_to_Wm2)
       end if
       if (solution%lWm2_dir .neqv. lWm2) then
         if (lWm2) then
-          solution%edir = solution%edir * solver%dir_scalevec_W_to_Wm2
+          call multiply(solution%edir, solver%dir_scalevec_W_to_Wm2)
         else
-          solution%edir = solution%edir * solver%dir_scalevec_Wm2_to_W
+          call multiply(solution%edir, solver%dir_scalevec_Wm2_to_W)
         end if
         solution%lWm2_dir = lWm2
       end if
@@ -4038,24 +4044,43 @@ contains
       allocate (solver%diff_scalevec_W_to_Wm2(size(solver%diff_scalevec_Wm2_to_W, 1), &
         & size(solver%diff_scalevec_Wm2_to_W, 2), size(solver%diff_scalevec_Wm2_to_W, 3), &
         & size(solver%diff_scalevec_Wm2_to_W, 4)))
-      where (solver%diff_scalevec_Wm2_to_W .ne. zero)
-        solver%diff_scalevec_W_to_Wm2 = one / solver%diff_scalevec_Wm2_to_W
-      elsewhere
-        solver%diff_scalevec_W_to_Wm2 = zero
-      end where
+      call invert(solver%diff_scalevec_Wm2_to_W, solver%diff_scalevec_W_to_Wm2)
     end if
 
     if (solution%lWm2_diff .neqv. lWm2) then
       if (lWm2) then
-        solution%ediff = solution%ediff * solver%diff_scalevec_W_to_Wm2
+        call multiply(solution%ediff, solver%diff_scalevec_W_to_Wm2)
       else
-        solution%ediff = solution%ediff * solver%diff_scalevec_Wm2_to_W
+        call multiply(solution%ediff, solver%diff_scalevec_Wm2_to_W)
       end if
       solution%lWm2_diff = lWm2
     end if
     call ts_log_end(solver%logs%scale_flx, ierr); call CHKERR(ierr)
 
   contains
+    subroutine invert(x, y) ! y = 1 / x, or 0 where x is 0, in threads
+      real(ireals), intent(in) :: x(:, :, :, :)
+      real(ireals), intent(out) :: y(:, :, :, :)
+      integer(iintegers) :: j
+!$omp parallel do
+      do j = 1, size(x, 4)
+        where (x(:, :, :, j) .ne. zero)
+          y(:, :, :, j) = one / x(:, :, :, j)
+        elsewhere
+          y(:, :, :, j) = zero
+        end where
+      end do
+    end subroutine
+
+    subroutine multiply(x, s) ! x = x * s, in threads
+      real(ireals), intent(inout) :: x(:, :, :, :)
+      real(ireals), intent(in) :: s(:, :, :, :)
+      integer(iintegers) :: j
+!$omp parallel do
+      do j = 1, size(x, 4)
+        x(:, :, :, j) = x(:, :, :, j) * s(:, :, :, j)
+      end do
+    end subroutine
 #ifdef HAVE_PETSC
     subroutine gen_scale_dir_flx_vec(solver, v, coord)
       class(t_solver) :: solver
@@ -4222,7 +4247,8 @@ contains
       real(ireals) :: Ax, Ay, Az
       zoff = 1 - coord%zs; xoff = 1 - coord%xs; yoff = 1 - coord%ys
       associate (atm => solver%atm)
-        ! Top faces: flat geometry Az = dx*dy
+        ! Top faces: flat geometry Az = dx*dy, each column (i, j) only sets its own faces, in threads
+!$omp parallel do private(i, k, ak, Az, iside)
         do j = coord%ys, coord%ye
           do i = coord%xs, coord%xe
             do k = coord%zs, coord%ze
@@ -4235,6 +4261,7 @@ contains
           end do
         end do
         ! Side faces
+!$omp parallel do private(i, k, ak, Ax, Ay, iside, l)
         do j = coord%ys, coord%ye
           do i = coord%xs, coord%xe
             do k = coord%zs, coord%ze - 1
@@ -4266,8 +4293,9 @@ contains
       real(ireals) :: Az, Ax, Ay
       zoff = 1 - C%zs; xoff = 1 - C%xs; yoff = 1 - C%ys
       associate (atm => solver%atm)
-        ! Top faces
+        ! Top faces, each column (i, j) only sets its own faces, in threads
         Az = atm%dx * atm%dy / real(solver%difftop%area_divider, ireals)
+!$omp parallel do private(i, k, iside, src)
         do j = C%ys, C%ye
           do i = C%xs, C%xe
             do k = C%zs, C%ze
@@ -4279,6 +4307,7 @@ contains
           end do
         end do
         ! Side faces
+!$omp parallel do private(i, k, ak, Ax, Ay, iside, src)
         do j = C%ys, C%ye
           do i = C%xs, C%xe
             do k = C%zs, C%ze - 1
@@ -5003,7 +5032,7 @@ contains
       real(ireals), pointer :: xedir(:, :, :, :)
       real(ireals) :: solrad
       integer(iintegers) :: idof, idofdst, idiff
-      integer(iintegers) :: k, i, j, src, dst
+      integer(iintegers) :: k, i, j, jp, src, dst
 
       xedir => null()
       associate (atm => solver%atm, &
@@ -5014,130 +5043,133 @@ contains
 
         xedir(0:C_dir%dof - 1, C_dir%zs:C_dir%ze, C_dir%gxs:C_dir%gxe, C_dir%gys:C_dir%gye) => xedir_in
 
-        do j = C_diff%ys, C_diff%ye
-          do i = C_diff%xs, C_diff%xe
-            do k = C_diff%zs, C_diff%ze - 1
+        do jp = 0, 1 ! a cell adds to its row j and to j + 1: threads take the even rows, then the odd ones
+!$omp parallel do private(i, k, idof, idofdst, idiff, src, dst, solrad, dir2diff)
+          do j = C_diff%ys + jp, C_diff%ye, 2
+            do i = C_diff%xs, C_diff%xe
+              do k = C_diff%zs, C_diff%ze - 1
 
-              if (any(xedir(:, k, i, j) .gt. epsilon(one))) then
-                if (atm%l1d(atmk(atm, k))) then
+                if (any(xedir(:, k, i, j) .gt. epsilon(one))) then
+                  if (atm%l1d(atmk(atm, k))) then
 
-                  do src = 1, solver%dirtop%dof
-                    do idiff = 1, solver%difftop%dof
-                      if (solver%difftop%is_inward(idiff)) then
-                        xsrc(idiff - 1, k + 1, i, j) = xsrc(idiff - 1, k + 1, i, j) &
-                          & + xedir(src - 1, k, i, j) * atm%a23(atmk(atm, k), i, j) &
-                          & / real(solver%difftop%streams, ireals)
-                      else
-                        xsrc(idiff - 1, k, i, j) = xsrc(idiff - 1, k, i, j) &
-                          & + xedir(src - 1, k, i, j) * atm%a13(atmk(atm, k), i, j) &
-                          & / real(solver%difftop%streams, ireals)
-                      end if
+                    do src = 1, solver%dirtop%dof
+                      do idiff = 1, solver%difftop%dof
+                        if (solver%difftop%is_inward(idiff)) then
+                          xsrc(idiff - 1, k + 1, i, j) = xsrc(idiff - 1, k + 1, i, j) &
+                            & + xedir(src - 1, k, i, j) * atm%a23(atmk(atm, k), i, j) &
+                            & / real(solver%difftop%streams, ireals)
+                        else
+                          xsrc(idiff - 1, k, i, j) = xsrc(idiff - 1, k, i, j) &
+                            & + xedir(src - 1, k, i, j) * atm%a13(atmk(atm, k), i, j) &
+                            & / real(solver%difftop%streams, ireals)
+                        end if
+                      end do
                     end do
-                  end do
 
-                else
+                  else
 
-                  dir2diff => solver%dir2diff(:, k, i, j)
-                  dst = 0
-                  do idofdst = 1, solver%difftop%dof
-                    src = 1
-                    do idof = 1, solver%dirtop%dof
-                      solrad = xedir(src - 1, k, i, j)
-                      if (solver%difftop%is_inward(idofdst)) then
-                        xsrc(dst, k + 1, i, j) = xsrc(dst, k + 1, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      else
-                        xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      end if
-                      src = src + 1
+                    dir2diff => solver%dir2diff(:, k, i, j)
+                    dst = 0
+                    do idofdst = 1, solver%difftop%dof
+                      src = 1
+                      do idof = 1, solver%dirtop%dof
+                        solrad = xedir(src - 1, k, i, j)
+                        if (solver%difftop%is_inward(idofdst)) then
+                          xsrc(dst, k + 1, i, j) = xsrc(dst, k + 1, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        else
+                          xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        end if
+                        src = src + 1
+                      end do
+                      do idof = 1, solver%dirside%dof
+                        solrad = xedir(src - 1, k, i + i1 - sun%xinc, j)
+                        if (solver%difftop%is_inward(idofdst)) then
+                          xsrc(dst, k + 1, i, j) = xsrc(dst, k + 1, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        else
+                          xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        end if
+                        src = src + 1
+                      end do
+                      do idof = 1, solver%dirside%dof
+                        solrad = xedir(src - 1, k, i, j + i1 - sun%yinc)
+                        if (solver%difftop%is_inward(idofdst)) then
+                          xsrc(dst, k + 1, i, j) = xsrc(dst, k + 1, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        else
+                          xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        end if
+                        src = src + 1
+                      end do
+                      dst = dst + 1
                     end do
-                    do idof = 1, solver%dirside%dof
-                      solrad = xedir(src - 1, k, i + i1 - sun%xinc, j)
-                      if (solver%difftop%is_inward(idofdst)) then
-                        xsrc(dst, k + 1, i, j) = xsrc(dst, k + 1, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      else
-                        xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      end if
-                      src = src + 1
-                    end do
-                    do idof = 1, solver%dirside%dof
-                      solrad = xedir(src - 1, k, i, j + i1 - sun%yinc)
-                      if (solver%difftop%is_inward(idofdst)) then
-                        xsrc(dst, k + 1, i, j) = xsrc(dst, k + 1, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      else
-                        xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      end if
-                      src = src + 1
-                    end do
-                    dst = dst + 1
-                  end do
 
-                  do idofdst = 1, solver%diffside%dof
-                    src = 1
-                    do idof = 1, solver%dirtop%dof
-                      solrad = xedir(src - 1, k, i, j)
-                      if (solver%diffside%is_inward(idofdst)) then
-                        xsrc(dst, k, i + 1, j) = xsrc(dst, k, i + 1, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      else
-                        xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      end if
-                      src = src + 1
+                    do idofdst = 1, solver%diffside%dof
+                      src = 1
+                      do idof = 1, solver%dirtop%dof
+                        solrad = xedir(src - 1, k, i, j)
+                        if (solver%diffside%is_inward(idofdst)) then
+                          xsrc(dst, k, i + 1, j) = xsrc(dst, k, i + 1, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        else
+                          xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        end if
+                        src = src + 1
+                      end do
+                      do idof = 1, solver%dirside%dof
+                        solrad = xedir(src - 1, k, i + i1 - sun%xinc, j)
+                        if (solver%diffside%is_inward(idofdst)) then
+                          xsrc(dst, k, i + 1, j) = xsrc(dst, k, i + 1, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        else
+                          xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        end if
+                        src = src + 1
+                      end do
+                      do idof = 1, solver%dirside%dof
+                        solrad = xedir(src - 1, k, i, j + i1 - sun%yinc)
+                        if (solver%diffside%is_inward(idofdst)) then
+                          xsrc(dst, k, i + 1, j) = xsrc(dst, k, i + 1, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        else
+                          xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        end if
+                        src = src + 1
+                      end do
+                      dst = dst + 1
                     end do
-                    do idof = 1, solver%dirside%dof
-                      solrad = xedir(src - 1, k, i + i1 - sun%xinc, j)
-                      if (solver%diffside%is_inward(idofdst)) then
-                        xsrc(dst, k, i + 1, j) = xsrc(dst, k, i + 1, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      else
-                        xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      end if
-                      src = src + 1
-                    end do
-                    do idof = 1, solver%dirside%dof
-                      solrad = xedir(src - 1, k, i, j + i1 - sun%yinc)
-                      if (solver%diffside%is_inward(idofdst)) then
-                        xsrc(dst, k, i + 1, j) = xsrc(dst, k, i + 1, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      else
-                        xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      end if
-                      src = src + 1
-                    end do
-                    dst = dst + 1
-                  end do
 
-                  do idofdst = 1, solver%diffside%dof
-                    src = 1
-                    do idof = 1, solver%dirtop%dof
-                      solrad = xedir(src - 1, k, i, j)
-                      if (solver%diffside%is_inward(idofdst)) then
-                        xsrc(dst, k, i, j + 1) = xsrc(dst, k, i, j + 1) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      else
-                        xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      end if
-                      src = src + 1
+                    do idofdst = 1, solver%diffside%dof
+                      src = 1
+                      do idof = 1, solver%dirtop%dof
+                        solrad = xedir(src - 1, k, i, j)
+                        if (solver%diffside%is_inward(idofdst)) then
+                          xsrc(dst, k, i, j + 1) = xsrc(dst, k, i, j + 1) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        else
+                          xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        end if
+                        src = src + 1
+                      end do
+                      do idof = 1, solver%dirside%dof
+                        solrad = xedir(src - 1, k, i + i1 - sun%xinc, j)
+                        if (solver%diffside%is_inward(idofdst)) then
+                          xsrc(dst, k, i, j + 1) = xsrc(dst, k, i, j + 1) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        else
+                          xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        end if
+                        src = src + 1
+                      end do
+                      do idof = 1, solver%dirside%dof
+                        solrad = xedir(src - 1, k, i, j + i1 - sun%yinc)
+                        if (solver%diffside%is_inward(idofdst)) then
+                          xsrc(dst, k, i, j + 1) = xsrc(dst, k, i, j + 1) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        else
+                          xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
+                        end if
+                        src = src + 1
+                      end do
+                      dst = dst + 1
                     end do
-                    do idof = 1, solver%dirside%dof
-                      solrad = xedir(src - 1, k, i + i1 - sun%xinc, j)
-                      if (solver%diffside%is_inward(idofdst)) then
-                        xsrc(dst, k, i, j + 1) = xsrc(dst, k, i, j + 1) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      else
-                        xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      end if
-                      src = src + 1
-                    end do
-                    do idof = 1, solver%dirside%dof
-                      solrad = xedir(src - 1, k, i, j + i1 - sun%yinc)
-                      if (solver%diffside%is_inward(idofdst)) then
-                        xsrc(dst, k, i, j + 1) = xsrc(dst, k, i, j + 1) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      else
-                        xsrc(dst, k, i, j) = xsrc(dst, k, i, j) + solrad * dir2diff((dst) * C_dir%dof + src)
-                      end if
-                      src = src + 1
-                    end do
-                    dst = dst + 1
-                  end do
 
-                end if ! 1D or Tenstream?
-              end if ! if solar
+                  end if ! 1D or Tenstream?
+                end if ! if solar
 
+              end do
             end do
           end do
         end do
@@ -5162,7 +5194,7 @@ contains
 
     subroutine set_thermal_source()
       real(ireals) :: Ax, Ay, Az, emis, b0, b1, btop, bbot, bfac, tauz
-      integer(iintegers) :: k, i, j, src, iside, ak
+      integer(iintegers) :: k, i, j, jp, src, iside, ak
       real(ireals), pointer :: diff2diff(:, :)
 
       associate (atm => solver%atm, &
@@ -5175,98 +5207,101 @@ contains
 
         Az = atm%dx * atm%dy / real(solver%difftop%area_divider, ireals)
 
-        do j = C_diff%ys, C_diff%ye
-          do i = C_diff%xs, C_diff%xe
-            do k = C_diff%zs, C_diff%ze - 1
-              ak = atmk(atm, k)
-              b0 = atm%planck(ak, i, j)
-              b1 = atm%planck(ak + 1, i, j)
-              tauz = atm%kabs(ak, i, j) * atm%dz(ak, i, j)
+        do jp = 0, 1 ! a cell adds to its row j and to j + 1: threads take the even rows, then the odd ones
+!$omp parallel do private(i, k, ak, Ax, Ay, emis, b0, b1, btop, bbot, bfac, tauz, src, iside, diff2diff)
+          do j = C_diff%ys + jp, C_diff%ye, 2
+            do i = C_diff%xs, C_diff%xe
+              do k = C_diff%zs, C_diff%ze - 1
+                ak = atmk(atm, k)
+                b0 = atm%planck(ak, i, j)
+                b1 = atm%planck(ak + 1, i, j)
+                tauz = atm%kabs(ak, i, j) * atm%dz(ak, i, j)
 
-              if (atm%l1d(ak)) then
+                if (atm%l1d(ak)) then
 
-                bfac = pi * Az / real(solver%difftop%streams, ireals)
+                  bfac = pi * Az / real(solver%difftop%streams, ireals)
 
-                if (atm%lcollapse .and. k .eq. i0) then
-                  btop = atm%Btop(i, j) * bfac
-                  bbot = atm%Bbot(i, j) * bfac
-                else
-                  emis = one - atm%a11(ak, i, j) - atm%a12(ak, i, j)
-                  emis = max(zero, min(one, emis))
+                  if (atm%lcollapse .and. k .eq. i0) then
+                    btop = atm%Btop(i, j) * bfac
+                    bbot = atm%Bbot(i, j) * bfac
+                  else
+                    emis = one - atm%a11(ak, i, j) - atm%a12(ak, i, j)
+                    emis = max(zero, min(one, emis))
+                    call B_eff(b1, b0, tauz, btop)
+                    call B_eff(b0, b1, tauz, bbot)
+                    btop = btop * bfac * emis
+                    bbot = bbot * bfac * emis
+                  end if
+
+                  do src = 0, solver%difftop%dof - 1
+                    if (solver%difftop%is_inward(i1 + src)) then
+                      xsrc(src, k + 1, i, j) = xsrc(src, k + 1, i, j) + bbot
+                    else
+                      xsrc(src, k, i, j) = xsrc(src, k, i, j) + btop
+                    end if
+                  end do
+
+                else ! Tenstream source terms
+
+                  Ax = atm%dy * atm%dz(ak, i, j) / real(solver%diffside%area_divider, ireals)
+                  Ay = atm%dx * atm%dz(ak, i, j) / real(solver%diffside%area_divider, ireals)
+
                   call B_eff(b1, b0, tauz, btop)
                   call B_eff(b0, b1, tauz, bbot)
-                  btop = btop * bfac * emis
-                  bbot = bbot * bfac * emis
-                end if
 
-                do src = 0, solver%difftop%dof - 1
-                  if (solver%difftop%is_inward(i1 + src)) then
-                    xsrc(src, k + 1, i, j) = xsrc(src, k + 1, i, j) + bbot
-                  else
-                    xsrc(src, k, i, j) = xsrc(src, k, i, j) + btop
-                  end if
-                end do
+                  diff2diff(0:C_diff%dof - 1, 0:C_diff%dof - 1) => solver%diff2diff(1:C_diff%dof**2, k, i, j)
 
-              else ! Tenstream source terms
+                  src = 0
+                  bfac = pi * Az / real(solver%difftop%streams, ireals)
+                  do iside = 1, solver%difftop%dof
+                    emis = one - sum(diff2diff(src, :))
+                    emis = max(zero, min(one, emis))
+                    if (solver%difftop%is_inward(iside) .eqv. .false.) then
+                      xsrc(src, k, i, j) = xsrc(src, k, i, j) + btop * bfac * emis
+                    else
+                      xsrc(src, k + 1, i, j) = xsrc(src, k + 1, i, j) + bbot * bfac * emis
+                    end if
+                    src = src + 1
+                  end do
 
-                Ax = atm%dy * atm%dz(ak, i, j) / real(solver%diffside%area_divider, ireals)
-                Ay = atm%dx * atm%dz(ak, i, j) / real(solver%diffside%area_divider, ireals)
+                  bfac = pi * Ax / real(solver%diffside%streams, ireals)
+                  do iside = 1, solver%diffside%dof
+                    emis = one - sum(diff2diff(src, :))
+                    emis = max(zero, min(one, emis))
+                    if (iside .gt. solver%diffside%dof / 2) then
+                      emis = btop * emis
+                    else
+                      emis = bbot * emis
+                    end if
+                    if (solver%diffside%is_inward(iside) .eqv. .false.) then
+                      xsrc(src, k, i, j) = xsrc(src, k, i, j) + emis * bfac
+                    else
+                      xsrc(src, k, i + 1, j) = xsrc(src, k, i + 1, j) + emis * bfac
+                    end if
+                    src = src + 1
+                  end do
 
-                call B_eff(b1, b0, tauz, btop)
-                call B_eff(b0, b1, tauz, bbot)
+                  bfac = pi * Ay / real(solver%diffside%streams, ireals)
+                  do iside = 1, solver%diffside%dof
+                    emis = one - sum(diff2diff(src, :))
+                    emis = max(zero, min(one, emis))
+                    if (iside .gt. solver%diffside%dof / 2) then
+                      emis = btop * emis
+                    else
+                      emis = bbot * emis
+                    end if
+                    if (solver%diffside%is_inward(iside) .eqv. .false.) then
+                      xsrc(src, k, i, j) = xsrc(src, k, i, j) + emis * bfac
+                    else
+                      xsrc(src, k, i, j + 1) = xsrc(src, k, i, j + 1) + emis * bfac
+                    end if
+                    src = src + 1
+                  end do
 
-                diff2diff(0:C_diff%dof - 1, 0:C_diff%dof - 1) => solver%diff2diff(1:C_diff%dof**2, k, i, j)
+                end if ! 1D or Tenstream?
 
-                src = 0
-                bfac = pi * Az / real(solver%difftop%streams, ireals)
-                do iside = 1, solver%difftop%dof
-                  emis = one - sum(diff2diff(src, :))
-                  emis = max(zero, min(one, emis))
-                  if (solver%difftop%is_inward(iside) .eqv. .false.) then
-                    xsrc(src, k, i, j) = xsrc(src, k, i, j) + btop * bfac * emis
-                  else
-                    xsrc(src, k + 1, i, j) = xsrc(src, k + 1, i, j) + bbot * bfac * emis
-                  end if
-                  src = src + 1
-                end do
-
-                bfac = pi * Ax / real(solver%diffside%streams, ireals)
-                do iside = 1, solver%diffside%dof
-                  emis = one - sum(diff2diff(src, :))
-                  emis = max(zero, min(one, emis))
-                  if (iside .gt. solver%diffside%dof / 2) then
-                    emis = btop * emis
-                  else
-                    emis = bbot * emis
-                  end if
-                  if (solver%diffside%is_inward(iside) .eqv. .false.) then
-                    xsrc(src, k, i, j) = xsrc(src, k, i, j) + emis * bfac
-                  else
-                    xsrc(src, k, i + 1, j) = xsrc(src, k, i + 1, j) + emis * bfac
-                  end if
-                  src = src + 1
-                end do
-
-                bfac = pi * Ay / real(solver%diffside%streams, ireals)
-                do iside = 1, solver%diffside%dof
-                  emis = one - sum(diff2diff(src, :))
-                  emis = max(zero, min(one, emis))
-                  if (iside .gt. solver%diffside%dof / 2) then
-                    emis = btop * emis
-                  else
-                    emis = bbot * emis
-                  end if
-                  if (solver%diffside%is_inward(iside) .eqv. .false.) then
-                    xsrc(src, k, i, j) = xsrc(src, k, i, j) + emis * bfac
-                  else
-                    xsrc(src, k, i, j + 1) = xsrc(src, k, i, j + 1) + emis * bfac
-                  end if
-                  src = src + 1
-                end do
-
-              end if ! 1D or Tenstream?
-
-            end do ! k
+              end do ! k
+            end do
           end do
         end do
 
@@ -5618,7 +5653,9 @@ contains
 
       if (by_coeff_divergence) then
 
+        ! each cell only changes its own absorption, the loops over cells run in threads
         if (solution%lsolar_rad .and. allocated(ledir)) then
+!$omp parallel do private(i, k, isrc, idof, cdiv, dir2dir, dir2diff)
           do j = C_one%ys, C_one%ye
             do i = C_one%xs, C_one%xe
               do k = C_one%zs, C_one%ze
@@ -5652,6 +5689,7 @@ contains
           end do
         end if
 
+!$omp parallel do private(i, k, isrc, idof, msrc, cdiv, diff2diff)
         do j = C_one%ys, C_one%ye
           do i = C_one%xs, C_one%xe
             do k = C_one%zs, C_one%ze
@@ -5692,6 +5730,7 @@ contains
           allocate (lsrc(0:C_diff%dof - 1, C_diff%zs:C_diff%ze, C_diff%gxs:C_diff%gxe, C_diff%gys:C_diff%gye), source=0._ireals)
           lsrc(:, :, C_diff%xs:C_diff%xe, C_diff%ys:C_diff%ye) = solver%b
           call halo_fill_5pt(solver%comm, C_diff, lsrc, ierr); call CHKERR(ierr)
+!$omp parallel do private(i, k, isrc, idof, msrc)
           do j = C_one%ys, C_one%ye
             do i = C_one%xs, C_one%xe
               do k = C_one%zs, C_one%ze

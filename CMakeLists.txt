@@ -509,9 +509,10 @@ endif()
 list(APPEND EXTLIB ${CMAKE_DL_LIBS}) # the GPU kernels look up the CUDA driver at runtime, see tenstr_gpu_pin
 
 # OpenMP threads for hybrid OpenMP/MPI runs, set OMP_NUM_THREADS.
-# Only the files with parallel loops are compiled with OpenMP: the kernels of the explicit solver and ecckd.
+# Only the files with parallel loops are compiled with OpenMP: the kernels of the explicit solver, pprts, pprts_sor and ecckd.
 # A program can only use one OpenMP runtime, i.e. with GPUs, the threads have to use the one of the GPU compiler.
-# That of the NVIDIA HPC SDK also works for code that was compiled with gfortran
+# That of the NVIDIA HPC SDK also works for code that was compiled with gfortran. Programs that link TenStream themselves
+# have to keep the order of EXTLIB: if libnvomp comes before libtenstream_gpu, the runtime finds no GPU and aborts
 option(ENABLE_OPENMP "OpenMP threads in the explicit solver and ecckd" OFF)
 if(ENABLE_OPENMP)
   find_package(OpenMP REQUIRED COMPONENTS Fortran)

@@ -125,8 +125,10 @@ endif()
 set(_cpu_kernels ${CMAKE_CURRENT_SOURCE_DIR}/pprts_explicit_kernels.F90)
 target_sources(pprts_base_objs PRIVATE ${_cpu_kernels})
 if(ENABLE_OPENMP)
-  # ecckd calls search and helper_functions from its threads, they need the flags to have private local variables
-  set_property(SOURCE ${_cpu_kernels} search.F90 helper_functions.F90 APPEND PROPERTY COMPILE_OPTIONS ${OpenMP_Fortran_FLAGS})
+  # ecckd calls search and helper_functions from its threads, they need the flags to have private local variables.
+  # pprts and pprts_sor have loops over the cells for absorption, sources, flux scaling and lookup points.
+  set_property(SOURCE ${_cpu_kernels} search.F90 helper_functions.F90 pprts.F90 pprts_sor.F90
+    APPEND PROPERTY COMPILE_OPTIONS ${OpenMP_Fortran_FLAGS})
 endif()
 
 # the same kernels for the GPU, either with a separate compiler or with the normal one to run them on the CPU
