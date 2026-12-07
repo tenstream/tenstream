@@ -38,11 +38,9 @@ contains
     real(ireals), intent(out) :: B
     integer(iintegers) :: imu
     real(ireals) :: mu
-    integer(iintegers), parameter :: Nmu = 2
-    real(ireals), save :: legendre_wi(Nmu) = -1._ireals
-    real(ireals), save :: legendre_pt(Nmu) = -1._ireals
-
-    if (legendre_wi(1) .lt. 0._ireals) call dgauss(size(legendre_wi), legendre_pt, legendre_wi)
+    ! Gauss-Legendre quadrature with 2 points on (0, 1), as dgauss: constants, so that threads can call it
+    real(ireals), parameter :: legendre_pt(2) = real([0.5d0 - 0.5d0 / sqrt(3d0), 0.5d0 + 0.5d0 / sqrt(3d0)], ireals)
+    real(ireals), parameter :: legendre_wi(2) = 0.5_ireals
 
     B = 0
     do imu = 1, size(legendre_pt)

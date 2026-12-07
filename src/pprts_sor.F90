@@ -696,6 +696,7 @@ contains
         allocate (pts(ndim, nz, C%xm))
         if (lgpu) call tenstr_gpu_lut_map(ndim, nmax, n, axes, ofs, nv, ntab, tab)
         do j = 1, C%ym ! row by row, so that the device never holds all coefficients
+!$omp parallel do private(k, ak, ext, d)
           do i = 1, C%xm
             do k = 1, nz
               ak = atmk(atm, C%zs + k - 1)
