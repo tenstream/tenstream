@@ -8,6 +8,9 @@ set( files
 
 # PPRTS
 add_library( tenstr_ecckd_objs OBJECT ${files} )
+if(ENABLE_OPENMP)
+  set_property(SOURCE ecckd_pprts.F90 ecckd_optprop.F90 APPEND PROPERTY COMPILE_OPTIONS ${OpenMP_Fortran_FLAGS})
+endif()
 add_dependencies(tenstr_ecckd_objs
   pprts_base
   pprts_rrtmg

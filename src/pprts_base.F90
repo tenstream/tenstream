@@ -4,7 +4,7 @@ module m_pprts_base
   use petsc
 #endif
 
-  use iso_fortran_env, only: int16, int32, real32
+  use iso_fortran_env, only: int16, int32, int64, real32
 
   use m_data_parameters, only: &
     & ireals, irealLUT, iintegers, mpiint, &
@@ -56,6 +56,7 @@ module m_pprts_base
     & halo_fill_edir, &
     & halo_fill_ediff, &
     & deallocate_diff2diff_ghost, &
+    & inv_dof, &
     & halo_reduce_5pt, &
     & prepare_solution, &
     & print_solution, &
@@ -218,6 +219,19 @@ module m_pprts_base
     type(t_ts_log_event) :: orient_face_normals
     type(t_ts_log_event) :: debug_output
     type(t_ts_log_event) :: setup_initial_guess
+
+    ! explicit diffuse solver and lookup of coefficients, on the CPU or GPU
+    type(t_ts_log_event) :: sor_setup
+    type(t_ts_log_event) :: ediff_sweep
+    type(t_ts_log_event) :: ediff_exchange
+    type(t_ts_log_event) :: ediff_norm
+    type(t_ts_log_event) :: lookup
+    ! copies to (put) and from (get) the GPU
+    type(t_ts_log_event) :: gpu_put_fields
+    type(t_ts_log_event) :: gpu_put_coeffs
+    type(t_ts_log_event) :: gpu_get_fields
+    type(t_ts_log_event) :: gpu_lookup_put
+    type(t_ts_log_event) :: gpu_lookup_get
   end type
 
   type t_pprts_shell_ctx
@@ -270,6 +284,7 @@ module m_pprts_base
 
     type(t_dof) :: difftop, diffside, dirtop, dirside
     real(ireals), allocatable, dimension(:, :, :, :) :: dir2dir, dir2diff, diff2diff
+    logical :: lpinned_diff2diff = .false. ! page-locked for the GPU, see sor_init in m_pprts_sor
     ! open boundaries: direct transport coeffs of the ghost cells outside of the sunward domain edges,
     ! regular (undistorted) boxes that continue the edge columns, (1:dof**2, zs:ze-1, ys:ye) and (1:dof**2, zs:ze-1, xs:xe)
     real(ireals), allocatable, dimension(:, :, :) :: dir2dir_ghost_x, dir2dir_ghost_y
@@ -560,6 +575,15 @@ contains
     end subroutine
   end subroutine
 
+  !> @brief vertical diffuse stream in the opposite direction, streams are counted from 0
+  pure function inv_dof(difftop, dof)
+    type(t_dof), intent(in) :: difftop
+    integer(iintegers), intent(in) :: dof
+    integer(iintegers) :: inv_dof
+    ! upward and downward streams are stored in pairs
+    inv_dof = dof + merge(1_iintegers, -1_iintegers, difftop%is_inward(1) .eqv. difftop%is_inward(1 + dof))
+  end function
+
   subroutine setup_log_events(logs, solvername)
     type(t_solver_log_events), intent(inout) :: logs
     character(len=*), optional :: solvername
@@ -604,6 +628,16 @@ contains
     call reg(trim(s)//'orient_face_normals', logs%orient_face_normals)
     call reg(trim(s)//'debug_output', logs%debug_output)
     call reg(trim(s)//'setup_initial_guess', logs%setup_initial_guess)
+    call reg(trim(s)//'Ediff_sweep', logs%ediff_sweep)
+    call reg(trim(s)//'Ediff_exchange', logs%ediff_exchange)
+    call reg(trim(s)//'Ediff_norm', logs%ediff_norm)
+    call reg(trim(s)//'sor_setup', logs%sor_setup)
+    call reg(trim(s)//'gpu_put_fields', logs%gpu_put_fields)
+    call reg(trim(s)//'gpu_put_coeffs', logs%gpu_put_coeffs)
+    call reg(trim(s)//'gpu_get_fields', logs%gpu_get_fields)
+    call reg(trim(s)//'gpu_lookup_put', logs%gpu_lookup_put)
+    call reg(trim(s)//'lookup', logs%lookup)
+    call reg(trim(s)//'gpu_lookup_get', logs%gpu_lookup_get)
   contains
     subroutine reg(name, event)
       character(len=*), intent(in) :: name
@@ -914,8 +948,9 @@ contains
 #ifdef HAVE_PETSC
     PetscBool :: lpetsc_is_initialized
 #endif
-    integer(iintegers) :: uid
+    integer(iintegers) :: uid, ierr_pin
     integer(mpiint) :: ierr, comm_save
+    external :: tenstr_gpu_pin
 
     comm_save = solver%comm
     if (solver%linitialized) then
@@ -974,6 +1009,10 @@ contains
       if (allocated(solver%dir2dir_ghost_corner)) deallocate (solver%dir2dir_ghost_corner)
       call deallocate_diff2diff_ghost(solver)
       call deallocate_allocatable(solver%dir2diff)
+      if (solver%lpinned_diff2diff) then
+        call tenstr_gpu_pin(0_iintegers, size(solver%diff2diff, kind=int64), solver%diff2diff, ierr_pin)
+        solver%lpinned_diff2diff = .false.
+      end if
       call deallocate_allocatable(solver%diff2diff)
 
       call destroy_coord(solver%C_dir)

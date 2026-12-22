@@ -24,6 +24,7 @@ module test_pprts_open_bc_scenes
   use m_helper_functions, only: &
     & CHKERR, &
     & deg2rad, &
+    & get_petsc_opt, &
     & insert_petsc_opt, &
     & spherical_2_cartesian, &
     & toStr
@@ -1107,5 +1108,81 @@ contains
   subroutine test_open_bc_diffuse_is_close_to_embedded_domain_2d(this)
     class(MpiTestMethod), intent(inout) :: this
     call check_open_bc_diffuse_is_close_to_embedded_domain(this, l2d=.true.)
+  end subroutine
+
+  ! The column colored solver (-<prefix>explicit_gpu) has to converge to the same solution as the CPU solver,
+  ! for periodic and open boundaries, 1D layers, odd domain sizes, solar (with buildings) and thermal radiation
+  @test(npes=[4, 2, 1])
+  subroutine test_explicit_gpu_matches_cpu(this)
+    class(MpiTestMethod), intent(inout) :: this
+
+    integer(iintegers), parameter :: Nbc = 5 ! periodic, open in x, open in x and y, the latter two with and without ghost cells
+    real(ireals), parameter :: eps = 1e-4_ireals ! relative to the maximum flux
+    real(ireals), dimension(2, Nbc) :: err_edn, err_eup, err_abso
+    logical :: lgpu_solar, lgpu_thermal, lflg
+    type(t_cfg) :: cfg
+    type(t_res) :: cpu, gpu
+    integer(iintegers) :: ibc, ithermal
+    integer(mpiint) :: comm, myid, ierr
+
+    comm = this%getMpiCommunicator()
+    myid = this%getProcessRank()
+
+    lgpu_solar = .false.
+    lgpu_thermal = .false.
+    call get_petsc_opt('', '-solar_diff_explicit_gpu', lgpu_solar, lflg, ierr); call CHKERR(ierr)
+    call get_petsc_opt('', '-thermal_diff_explicit_gpu', lgpu_thermal, lflg, ierr); call CHKERR(ierr)
+
+    cfg%Nx = 7
+    cfg%Ny = 5
+    cfg%dz = dz_mixed
+    cfg%phi0 = 20
+    cfg%w0 = .9_ireals
+    cfg%g = .5_ireals
+    cfg%albedo = .3_ireals
+    cfg%kabs_scale = 3
+    err_edn = -one; err_eup = -one; err_abso = -one
+
+    do ibc = 1, Nbc
+      cfg%lopen_bc = ibc .gt. 1
+      cfg%lopen_y = ibc .gt. 3
+      cfg%l2d = modulo(ibc, 2_iintegers) .eq. 1
+      do ithermal = 1, 2
+        cfg%lthermal = ithermal .eq. 2
+        call set_gpu_option(.false., .false.)
+        call solve_scene(comm, cfg, cpu)
+        call set_gpu_option(.true., .true.)
+        call solve_scene(comm, cfg, gpu)
+        if (myid .eq. 0) then
+          err_edn(ithermal, ibc) = rel_diff(gpu%edn, cpu%edn)
+          err_eup(ithermal, ibc) = rel_diff(gpu%eup, cpu%eup)
+          err_abso(ithermal, ibc) = rel_diff(gpu%abso, cpu%abso)
+          print *, 'explicit_gpu vs cpu: ', 'bc', ibc, ' thermal', cfg%lthermal, &
+            & ' max diff edn, eup, abso', err_edn(ithermal, ibc), &
+            & err_eup(ithermal, ibc), err_abso(ithermal, ibc)
+        end if
+      end do
+    end do
+    call set_gpu_option(lgpu_solar, lgpu_thermal)
+
+    @assertFalse(loption_mismatch, 'solver did not pick up the -pprts_open_bc options')
+    if (myid .ne. 0) return
+    @assertTrue(all(err_edn .lt. eps), 'edn of the GPU solver differs')
+    @assertTrue(all(err_eup .lt. eps), 'eup of the GPU solver differs')
+    @assertTrue(all(err_abso .lt. 10 * eps), 'absorption of the GPU solver differs')
+
+  contains
+
+    subroutine set_gpu_option(lsolar, lthermal)
+      logical, intent(in) :: lsolar, lthermal
+      call insert_petsc_opt('-solar_diff_explicit_gpu '//merge('yes', 'no ', lsolar), ierr); call CHKERR(ierr)
+      call insert_petsc_opt('-thermal_diff_explicit_gpu '//merge('yes', 'no ', lthermal), ierr); call CHKERR(ierr)
+    end subroutine
+
+    pure function rel_diff(a, ref) result(d)
+      real(ireals), intent(in) :: a(:, :, :), ref(:, :, :)
+      real(ireals) :: d
+      d = maxval(abs(a - ref)) / maxval(abs(ref))
+    end function
   end subroutine
 end module

@@ -778,7 +778,7 @@ program main
 
   implicit none
 
-  integer(mpiint) :: ierr, myid
+  integer(mpiint) :: ierr, myid, thread_level
   logical :: lthermal, lsolar, lflg, lflgwc, lflgic
   character(len=10*default_str_len) :: wcfile, icfile, outfile
   real(ireals) :: Ag, phi0, theta0, Tsrfc, dTdz
@@ -787,7 +787,7 @@ program main
 
   logical :: luse_plexrt
 
-  call mpi_init(ierr)
+  call mpi_init_thread(MPI_THREAD_FUNNELED, thread_level, ierr)
   call init_mpi_data_parameters(mpi_comm_world)
   call read_commandline_options(mpi_comm_world)
   call mpi_comm_rank(mpi_comm_world, myid, ierr)

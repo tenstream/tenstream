@@ -2,7 +2,7 @@ module test_interp
   use m_data_parameters, only: iintegers, irealLUT, default_str_len
   use m_helper_functions, only: ndarray_offsets, meanval
   use m_tenstream_interpolation, only: interp_1d, interp_2d, &
-                                       interp_vec_simplex_nd
+                                       interp_vec_simplex_nd, interp_vec_reduce_trailing_dims
 
   use pfunit_mod
 
@@ -461,6 +461,47 @@ contains
         2**5 * m + &
         2**6 * n
     end function
+  end subroutine
+
+  @test(npes=[1])
+  subroutine test_interp_vec_reduce_trailing_dims(this)
+    ! interpolating first in the trailing 2 dims (as done by the LUT sun cache)
+    ! and then in the leading dims has to give the same result as the full N-D interpolation
+    class(MpiTestMethod), intent(inout) :: this
+
+    integer(iintegers), parameter :: Nc = 5, dshape(6) = [4, 3, 5, 2, 4, 3]
+    real(irealLUT), allocatable :: db(:, :), Cred(:, :)
+    real(irealLUT) :: pti(6), r(6), res_full(Nc), res_red(Nc)
+    integer(iintegers) :: db_offsets(6), itest, d
+
+    call ndarray_offsets(dshape, db_offsets)
+    allocate (db(Nc, product(dshape)))
+    call random_number(db)
+    allocate (Cred(Nc, db_offsets(5)))
+
+    do itest = 1, 200
+      call random_number(r)
+      pti = one + r * real(dshape - 1, irealLUT)
+      ! also test locations exactly on and very close to the lattice (snapping) in the trailing dims
+      select case (modulo(itest, 4_iintegers))
+      case (1)
+        pti(5:6) = real(nint(pti(5:6)), irealLUT)
+      case (2)
+        pti(5) = real(nint(pti(5)), irealLUT) + 1e-4_ireallut * merge(one, -one, nint(pti(5)) .lt. dshape(5))
+      case (3)
+        pti(1:4) = real(nint(pti(1:4)), irealLUT)
+      end select
+      do d = 1, 6
+        pti(d) = min(max(pti(d), one), real(dshape(d), irealLUT))
+      end do
+
+      call interp_vec_simplex_nd(pti, db, db_offsets, res_full)
+
+      call interp_vec_reduce_trailing_dims(pti(5:6), db, db_offsets, Cred)
+      call interp_vec_simplex_nd(pti(1:4), Cred, db_offsets(1:4), res_red)
+
+      @assertEqual(res_full, res_red, tol, 'reduced interpolation differs from full interpolation')
+    end do
   end subroutine
 
 end module

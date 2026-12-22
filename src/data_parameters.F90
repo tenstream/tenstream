@@ -164,7 +164,7 @@ contains
     use petsc
 #endif
     integer(mpiint), intent(in) :: comm
-    integer(mpiint) :: dtsize, ierr, myid, numnodes, mpierr
+    integer(mpiint) :: dtsize, ierr, myid, numnodes, mpierr, thread_level
     logical :: lmpi_is_initialized
 #ifdef HAVE_PETSC
     logical :: lallsame
@@ -175,7 +175,7 @@ contains
 
     call mpi_initialized(lmpi_is_initialized, mpierr)
     if (mpierr .ne. 0) call mpi_abort(comm, mpierr, ierr)
-    if (.not. lmpi_is_initialized) call mpi_init(mpierr)
+    if (.not. lmpi_is_initialized) call mpi_init_thread(MPI_THREAD_FUNNELED, thread_level, mpierr)
     if (mpierr .ne. 0) call mpi_abort(comm, mpierr, ierr)
 
     call MPI_COMM_RANK(comm, myid, mpierr)
