@@ -506,7 +506,11 @@ if(GPU_Fortran_COMPILER)
   list(APPEND EXTLIB ${TENSTR_GPU_LIB})
   list(APPEND CMAKE_INSTALL_RPATH "$ORIGIN/../lib")
 endif()
-list(APPEND EXTLIB ${CMAKE_DL_LIBS}) # the GPU kernels look up the CUDA driver at runtime, see tenstr_gpu_pin
+# the GPU kernels look up the CUDA driver at runtime, see tenstr_gpu_pin
+# as linker flag, CMAKE_DL_LIBS is the bare name "dl", which breaks the link line in the pkg-config file
+if(CMAKE_DL_LIBS)
+  list(APPEND EXTLIB "-l${CMAKE_DL_LIBS}")
+endif()
 
 # OpenMP threads for hybrid OpenMP/MPI runs, set OMP_NUM_THREADS.
 # Only the files with parallel loops are compiled with OpenMP: the kernels of the explicit solver, pprts, pprts_sor and ecckd.
